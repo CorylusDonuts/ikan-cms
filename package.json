@@ -1,0 +1,29 @@
+{
+  "name": "@ikan/cms",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cloudflare": "./src/drivers/cloudflare/index.ts",
+    "./assets": "./src/assets.ts"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test:integration": "node --test test/integration/*.test.ts",
+    "panel:build": "node scripts/build-panel.ts",
+    "panel:check": "svelte-check --tsconfig src/panel/tsconfig.json",
+    "panel:dev": "vite --config src/panel/vite.config.ts"
+  },
+  "devDependencies": {
+    "@sveltejs/ts-content-mapper": "^0.2.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/node": "^26.6.12",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "wrangler": "^4.176.0"
+  }
+}
