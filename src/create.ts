@@ -14,9 +14,10 @@ import { createAuthRoutes } from './http/routes/auth.ts';
 import { ByteLru } from './core/cache.ts';
 import { createVersionRegistry } from './core/versions.ts';
 import type { VersionRegistry } from './core/versions.ts';
-import { composeHooks } from './core/hooks.ts';
-import { createExecutor } from './core/execute.ts';
-import type { Executor } from './core/execute.ts';
+import { createHookRegistry } from './core/hooks.ts';
+import type { HookRegistry, HookServices } from './core/hooks.ts';
+import { createRowsService } from './core/rows-service.ts';
+import type { RowsService } from './core/rows-service.ts';
 import { createStartupGate } from './core/startup.ts';
 import type { StartupGate } from './core/startup.ts';
 import { createSchemaService } from './core/schema/service.ts';
@@ -63,9 +64,10 @@ type Wiring = {
   config: NormalizedConfig;
   versions: VersionRegistry;
   schema: SchemaService;
-  executor: Executor;
+  rows: RowsService;
   files: FileService;
   auth: AuthSystem;
+  hooks: HookRegistry;
   startup: StartupGate;
   assets: (method: string, path: string) => Response | null;
   routes: RouteDef[];
@@ -116,28 +118,34 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
 
   const versions = createVersionRegistry();
   const cache = buildCache(config);
+
+  if (config.hooks !== undefined && !Array.isArray(config.hooks)) {
+    throw new Error('hooks must be an array');
+  }
+  let services: HookServices | undefined;
+  const systemHooks = createSystemHooks({ sql, adminRole: config.adminRole });
+  const hookRegistry = createHookRegistry({
+    system: systemHooks,
+    user: config.hooks ?? [],
+    getServices: () => services!,
+  });
+
   const schema = createSchemaService({
     sql,
     versions,
     ...(config.schemaCache !== undefined ? { cache: config.schemaCache } : {}),
+    hooks: hookRegistry,
   });
-
-  const systemHooks = createSystemHooks({
-    sql,
-    adminRole: config.adminRole,
-    hooks: config.hooks,
-  });
-  const queryHooks = composeHooks(systemHooks, config.hooks);
-  const executor = createExecutor({ sql, schema, versions, cache, hooks: queryHooks });
-
-  const files = createFileService({ blob, hooks: config.hooks });
+  const files = createFileService({ blob, hooks: hookRegistry });
+  const rows = createRowsService({ sql, schema, versions, cache, hooks: hookRegistry });
+  services = { rows, files, schema };
 
   const auth = createAuthSystem({
     sql,
     versions,
     adminRole: config.adminRole,
     ...(config.seedAdminUser !== undefined ? { seedAdminUser: config.seedAdminUser } : {}),
-    ...(config.hooks !== undefined ? { hooks: config.hooks } : {}),
+    hooks: hookRegistry,
     ...(config.permissionsCache !== undefined
       ? { permissionsCache: config.permissionsCache }
       : {}),
@@ -147,12 +155,13 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
     getConfig: () => config,
     systemMigrate: () => auth.migrate(),
     schema,
+    hooks: hookRegistry,
   });
 
   const assets = createAssetHandler(config.assets, config.basePath);
 
   const routes: RouteDef[] = [
-    ...createItemRoutes({ executor, schema, cfg: config }),
+    ...createItemRoutes({ rows, schema, cfg: config }),
     ...createSchemaRoutes({ schema, hiddenColumns: HIDDEN_COLUMNS }),
     ...createTableRoutes({ schema }),
     ...createFileRoutes({ files }),
@@ -161,10 +170,11 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
       secret: config.secret,
       sessionTtlSec: config.sessionTtlSec,
       basePath: config.basePath,
+      hooks: hookRegistry,
     }),
   ];
 
-  return { config, versions, schema, executor, files, auth, startup, assets, routes };
+  return { config, versions, schema, rows, files, auth, hooks: hookRegistry, startup, assets, routes };
 }
 
 const HIDDEN_COLUMNS_BY_LOWER = new Map<string, string[]>(
@@ -241,7 +251,7 @@ function makeClient(w: Wiring, caller: Caller): CmsClient {
       ) {
         throw new HttpError(400, 'VALIDATION', 'query must be an object');
       }
-      return w.executor.select(table, query, ctx);
+      return w.rows.select(table, query, ctx);
     },
 
     async list(table, opts) {
@@ -275,7 +285,7 @@ function makeClient(w: Wiring, caller: Caller): CmsClient {
           column: '*' as const,
           alias: 'count' as const,
         }));
-        const result = await w.executor.selectWithAggregates(table, query, specs, ctx);
+        const result = await w.rows.selectWithAggregates(table, query, specs, ctx);
         return {
           data: result.rows,
           meta: {
@@ -285,7 +295,7 @@ function makeClient(w: Wiring, caller: Caller): CmsClient {
           },
         };
       }
-      const data = await w.executor.select(table, query, ctx);
+      const data = await w.rows.select(table, query, ctx);
       return { data, meta: { limit: query.limit, offset: query.offset } };
     },
 
@@ -322,7 +332,7 @@ function makeClient(w: Wiring, caller: Caller): CmsClient {
           throw new HttpError(400, 'VALIDATION', 'invalid primary key value');
         }
       }
-      const rows = await w.executor.select(
+      const rows = await w.rows.select(
         table,
         {
           filter: { kind: 'cmp', column: pkCol, op: '==', value: pk as Literal },
@@ -337,15 +347,15 @@ function makeClient(w: Wiring, caller: Caller): CmsClient {
     },
 
     create(table, values) {
-      return w.executor.insert(table, values, ctx);
+      return w.rows.insert(table, values, ctx);
     },
 
     update(table, pk, values) {
-      return w.executor.update(table, pk, values, ctx);
+      return w.rows.update(table, pk, values, ctx);
     },
 
     remove(table, pk) {
-      return w.executor.delete(table, pk, ctx);
+      return w.rows.delete(table, pk, ctx);
     },
 
     schema,
@@ -479,7 +489,7 @@ export function createCms<E = unknown>(
           opts?.caller ??
           (await resolveCaller(req, {
             auth: w.auth,
-            ...(w.config.hooks !== undefined ? { hooks: w.config.hooks } : {}),
+            hooks: w.hooks,
             secret: w.config.secret,
           }));
         const match = matchRoute(w.routes, req.method, apiSub);

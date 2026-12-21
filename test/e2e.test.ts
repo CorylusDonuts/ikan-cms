@@ -11,7 +11,7 @@ import type {
   Cms,
   CmsClient,
   CmsConfig,
-  Hooks,
+  Hook,
   Row,
   SqlDriver,
   SqlStatement,
@@ -371,31 +371,35 @@ test('API 404/405 envelopes, invalid JSON body, asset-zone method handling', asy
 // Startup
 // ---------------------------------------------------------------------------
 
-test('startup: onStartup runs once (concurrently and across requests), ensureSchema works', async () => {
+test('startup: lifecycle.startup runs once (concurrently and across requests), ensureSchema works', async () => {
   let hookCount = 0;
   let schemaCalls = 0;
   const seen: Array<{ hasSql: boolean; hasBlob: boolean; hasConfig: boolean }> = [];
   const cms = createCms(
     makeTestConfig({
       seedAdminUser: SEED,
-      onStartup: [
-        async (ctx) => {
-          hookCount++;
-          seen.push({
-            hasSql: typeof ctx.sql.all === 'function',
-            hasBlob: typeof ctx.blob.head === 'function',
-            hasConfig: typeof ctx.config.secret === 'string',
-          });
-          await ctx.ensureSchema([
-            {
-              name: 'notes',
-              columns: [
-                { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
-                { name: 'body', type: 'TEXT' },
-              ],
-            },
-          ]);
-          schemaCalls++;
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          async before(ctx) {
+            const startup = ctx.input;
+            hookCount++;
+            seen.push({
+              hasSql: typeof startup.sql.all === 'function',
+              hasBlob: typeof startup.blob.head === 'function',
+              hasConfig: typeof startup.config.secret === 'string',
+            });
+            await startup.ensureSchema([
+              {
+                name: 'notes',
+                columns: [
+                  { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
+                  { name: 'body', type: 'TEXT' },
+                ],
+              },
+            ]);
+            schemaCalls++;
+          },
         },
       ],
     }),
@@ -416,16 +420,19 @@ test('startup: onStartup runs once (concurrently and across requests), ensureSch
   assert.deepEqual(notes.data, []);
   assert.equal(hookCount, 1);
 
-  // A second instance: migrate() runs system migration only, never onStartup.
+  // A second instance: migrate() runs system migration only, never lifecycle.startup.
   let migrateHookCount = 0;
   const sql = makeDb();
   const cms2 = createCms(
     makeTestConfig({
       sql,
       seedAdminUser: SEED,
-      onStartup: [
-        () => {
-          migrateHookCount++;
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          before() {
+            migrateHookCount++;
+          },
         },
       ],
     }),
@@ -446,10 +453,13 @@ test('startup failure rejects fetch/ensureStarted and resets the gate for retry'
   const cms = createCms(
     makeTestConfig({
       seedAdminUser: SEED,
-      onStartup: [
-        () => {
-          attempts++;
-          if (attempts <= 2) throw new Error('startup boom');
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          before() {
+            attempts++;
+            if (attempts <= 2) throw new Error('startup boom');
+          },
         },
       ],
     }),
@@ -472,10 +482,13 @@ test('startup failure rejects fetch/ensureStarted and resets the gate for retry'
   const failing = createCms(
     makeTestConfig({
       seedAdminUser: SEED,
-      onStartup: [
-        () => {
-          fetchAttempts++;
-          throw new Error('fetch startup boom');
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          before() {
+            fetchAttempts++;
+            throw new Error('fetch startup boom');
+          },
         },
       ],
     }),
@@ -486,7 +499,7 @@ test('startup failure rejects fetch/ensureStarted and resets the gate for retry'
     /fetch startup boom/,
   );
   assert.equal(fetchAttempts, 2);
-  // migrate() runs system migration only and never invokes onStartup.
+  // migrate() runs system migration only and never invokes lifecycle.startup.
   await failing.migrate(ENV);
   assert.equal(fetchAttempts, 2);
 });
@@ -1148,7 +1161,7 @@ test('files over HTTP: put/get/head/range/304/delete/list + RBAC denial', async 
   assert.equal(getHello.headers.get('content-type'), 'text/plain');
   assert.equal(getHello.headers.get('content-length'), '11');
   assert.equal(getHello.headers.get('accept-ranges'), 'bytes');
-  assert.equal(getHello.headers.get('cache-control'), 'no-store');
+  assert.equal(getHello.headers.get('cache-control'), null);
   const etag = getHello.headers.get('etag') ?? '';
   assert.match(etag, /^".+"$/);
 
@@ -1760,9 +1773,12 @@ test('config resolver: lazy once per instance, env passed, root basePath works',
       basePath: '/',
       seedAdminUser: SEED,
       sessionTtlSec: 60,
-      onStartup: [
-        () => {
-          startupCount++;
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          before() {
+            startupCount++;
+          },
         },
       ],
     });
@@ -1816,47 +1832,85 @@ test('config resolver: lazy once per instance, env passed, root basePath works',
 });
 
 // ---------------------------------------------------------------------------
-// Hook wiring: authenticate, beforeQuery/afterRead composition, files, user hooks
+// Hook wiring: auth, rows hook composition, files, rows.insert/auth.login overrides
 // ---------------------------------------------------------------------------
 
-test('config hooks wiring: authenticate, system hook composition, files, onCreateUser/onLogin', async () => {
+test('config hooks wiring: authenticate, system hook composition, files, rows.insert/auth.login overrides', async () => {
   const fileOps: string[] = [];
   let beforeCalls = 0;
-  const hooks: Hooks = {
-    authenticate: async (req) => {
-      const user = req.headers.get('x-hook-user');
-      if (user === null || user === '') return null;
-      return {
-        username: user,
-        role: 'admin',
-        system: false,
-        permissions: fullPermissions(),
-      };
+  const hooks: Hook[] = [
+    {
+      event: 'auth.authenticate',
+      before(ctx) {
+        const user = ctx.request.headers.get('x-hook-user');
+        if (user === null || user === '') {
+          ctx.input.caller = null;
+          return;
+        }
+        ctx.input.caller = {
+          username: user,
+          role: 'admin',
+          system: false,
+          permissions: fullPermissions(),
+        };
+      },
     },
-    beforeQuery: (ctx) => {
-      beforeCalls++;
-      if (ctx.table === 'posts' && ctx.action === 'select' && ctx.query !== null) {
-        ctx.query.limit = 1;
-      }
+    {
+      event: 'rows.select',
+      before(ctx) {
+        beforeCalls++;
+        if (ctx.input.table === 'posts') {
+          ctx.input.query.limit = 1;
+        }
+      },
     },
-    afterRead: (ctx) => {
-      if (ctx.table === '_cms_users') {
-        return ctx.rows.map((row) => ({ ...row, tagged: true }));
-      }
+    {
+      event: 'rows.select',
+      after(ctx) {
+        if (ctx.input.table === '_cms_users') {
+          ctx.result = ctx.result.map((row) => ({ ...row, tagged: true }));
+        }
+      },
     },
-    onFileAccess: (ctx) => {
-      fileOps.push(`${ctx.op}:${ctx.key ?? ctx.prefix ?? ''}`);
-      if (ctx.key === 'denied.txt') {
-        throw new HttpError(403, 'FORBIDDEN', 'file hook denied');
-      }
+    {
+      event: 'files.write',
+      before(ctx) {
+        fileOps.push(`write:${ctx.input.key}`);
+        if (ctx.input.key === 'denied.txt') {
+          throw new HttpError(403, 'FORBIDDEN', 'file hook denied');
+        }
+      },
     },
-    onCreateUser: (ctx) => {
-      if (ctx.user.username === 'hooked') return { role: 'editor' };
+    {
+      event: 'files.read',
+      before(ctx) {
+        fileOps.push(`read:${ctx.input.key}`);
+      },
     },
-    onLogin: (ctx) => {
-      if (ctx.user.username === 'hooked') return { role: 'viewer' };
+    {
+      event: 'files.list',
+      before(ctx) {
+        fileOps.push(`list:${ctx.input.prefix}`);
+      },
     },
-  };
+    {
+      event: 'rows.insert',
+      match: (ctx) => ctx.input.table.toLowerCase() === '_cms_users',
+      before(ctx) {
+        if (ctx.input.values.username === 'hooked') {
+          ctx.input.values.role = 'editor';
+        }
+      },
+    },
+    {
+      event: 'auth.login',
+      after(ctx) {
+        if (ctx.result.user.username === 'hooked') {
+          ctx.result.role = 'viewer';
+        }
+      },
+    },
+  ];
 
   const cms = createCms(makeTestConfig({ seedAdminUser: SEED, hooks }));
 
@@ -1897,7 +1951,7 @@ test('config hooks wiring: authenticate, system hook composition, files, onCreat
   }
   beforeCalls = 0;
 
-  // User beforeQuery runs after system beforeQuery and mutates the query.
+  // User rows.select before runs after system before and mutates the query.
   const limited = await request(cms, ENV, 'GET', '/admin/api/items/posts', {
     headers: { 'x-hook-user': 'operator' },
   });
@@ -1907,7 +1961,7 @@ test('config hooks wiring: authenticate, system hook composition, files, onCreat
   assert.deepEqual(limitedBody.meta, { limit: 1, offset: 0 });
   assert.ok(beforeCalls > 0);
 
-  // User afterRead runs before system afterRead: tag survives, password_hash does not.
+  // User rows.select after runs before system after: tag survives, password_hash does not.
   const usersRes = await request(cms, ENV, 'GET', '/admin/api/items/_cms_users', {
     headers: { 'x-hook-user': 'operator' },
   });
@@ -1917,7 +1971,7 @@ test('config hooks wiring: authenticate, system hook composition, files, onCreat
   assert.equal(rows[0]!.tagged, true);
   assert.equal(Object.hasOwn(rows[0]!, 'password_hash'), false);
 
-  // onCreateUser override applies on insert via /items.
+  // Trusted rows.insert before hook overrides the default role after system validation.
   const createdUser = await request(cms, ENV, 'POST', '/admin/api/items/_cms_users', {
     headers: { 'x-hook-user': 'operator' },
     body: { username: 'hooked', password: 'password123' },
@@ -1925,7 +1979,7 @@ test('config hooks wiring: authenticate, system hook composition, files, onCreat
   assert.equal(createdUser.status, 201);
   assert.equal(((await jsonOf(createdUser)).data as Json).role, 'editor');
 
-  // onLogin override applies at login.
+  // auth.login after hook overrides the role before system role validation.
   const hookedLogin = await login(cms, ENV, 'hooked', 'password123');
   assert.equal(hookedLogin.res.status, 200);
   assert.deepEqual(hookedLogin.body.data, {
@@ -1935,7 +1989,7 @@ test('config hooks wiring: authenticate, system hook composition, files, onCreat
     permissions: { tables: { posts: ['read'] }, folders: {} },
   });
 
-  // onFileAccess observes ops and can deny.
+  // files.* before hooks observe ops and can deny.
   const putOk = await request(cms, ENV, 'PUT', '/admin/api/files/ok.txt', {
     headers: { 'x-hook-user': 'operator' },
     rawBody: 'ok',
@@ -1994,11 +2048,14 @@ test('config secret is required and fails fast at wiring', async () => {
 test('fetch resolves authenticate hook failures inside JSON error envelopes', async () => {
   const authErrorCms = createCms(
     makeTestConfig({
-      hooks: {
-        authenticate: async () => {
-          throw new HttpError(401, 'UNAUTHENTICATED', 'bad token');
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before() {
+            throw new HttpError(401, 'UNAUTHENTICATED', 'bad token');
+          },
         },
-      },
+      ],
     }),
   );
   const res401 = await authErrorCms.fetch(new Request(`${BASE}/admin/api/schema`), ENV);
@@ -2011,11 +2068,14 @@ test('fetch resolves authenticate hook failures inside JSON error envelopes', as
 
   const forbiddenCms = createCms(
     makeTestConfig({
-      hooks: {
-        authenticate: async () => {
-          throw new HttpError(403, 'FORBIDDEN', 'not allowed');
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before() {
+            throw new HttpError(403, 'FORBIDDEN', 'not allowed');
+          },
         },
-      },
+      ],
     }),
   );
   const res403 = await forbiddenCms.fetch(new Request(`${BASE}/admin/api/schema`), ENV);
@@ -2027,11 +2087,14 @@ test('fetch resolves authenticate hook failures inside JSON error envelopes', as
 
   const plainErrorCms = createCms(
     makeTestConfig({
-      hooks: {
-        authenticate: async () => {
-          throw new Error('hook exploded');
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before() {
+            throw new Error('hook exploded');
+          },
         },
-      },
+      ],
     }),
   );
   const res500 = await plainErrorCms.fetch(new Request(`${BASE}/admin/api/schema`), ENV);
@@ -2041,11 +2104,18 @@ test('fetch resolves authenticate hook failures inside JSON error envelopes', as
     error: { code: 'INTERNAL', message: 'Internal error' },
   });
 
-  // Returning null preserves the anonymous path.
+  // Short-circuiting the authenticate input to null preserves the anonymous path.
   const anonHookCms = createCms(
     makeTestConfig({
       seedAdminUser: SEED,
-      hooks: { authenticate: async () => null },
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before(ctx) {
+            ctx.input.caller = null;
+          },
+        },
+      ],
     }),
   );
   const anonMe = await anonHookCms.fetch(new Request(`${BASE}/admin/api/auth/me`), ENV);
@@ -2104,11 +2174,14 @@ test('HEAD error responses are bodyless with preserved status and headers', asyn
   // 500 wrapper and resolveCaller HttpError are bodyless on HEAD too.
   const throwingCms = createCms(
     makeTestConfig({
-      hooks: {
-        authenticate: async () => {
-          throw new Error('head boom');
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before() {
+            throw new Error('head boom');
+          },
         },
-      },
+      ],
     }),
   );
   const boomHead = await request(throwingCms, ENV, 'HEAD', '/admin/api/schema');
@@ -2117,11 +2190,14 @@ test('HEAD error responses are bodyless with preserved status and headers', asyn
 
   const denyingCms = createCms(
     makeTestConfig({
-      hooks: {
-        authenticate: async () => {
-          throw new HttpError(403, 'FORBIDDEN', 'denied');
+      hooks: [
+        {
+          event: 'auth.authenticate',
+          before() {
+            throw new HttpError(403, 'FORBIDDEN', 'denied');
+          },
         },
-      },
+      ],
     }),
   );
   const denyHead = await request(denyingCms, ENV, 'HEAD', '/admin/api/schema');
@@ -2352,7 +2428,7 @@ test('CmsClient.list aggregates plumbing: count respects filter, ignores paging,
   );
 });
 
-test('hashPassword export works and onStartup can create an admin via ctx.sql', async () => {
+test('hashPassword export works and lifecycle.startup can create an admin via ctx.input.sql', async () => {
   const hashed = await hashPassword('password123');
   assert.match(hashed, /^pbkdf2-sha256\$100000\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$/);
   assert.equal(await verifyPassword('password123', hashed), true);
@@ -2360,13 +2436,17 @@ test('hashPassword export works and onStartup can create an admin via ctx.sql', 
 
   const cms = createCms(
     makeTestConfig({
-      onStartup: [
-        async (ctx) => {
-          const passwordHash = await hashPassword('hookpassword');
-          await ctx.sql.run(
-            'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, ?, ?, ?)',
-            ['hookadmin', null, 'admin', passwordHash],
-          );
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          async before(ctx) {
+            const { sql } = ctx.input;
+            const passwordHash = await hashPassword('hookpassword');
+            await sql.run(
+              'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, ?, ?, ?)',
+              ['hookadmin', null, 'admin', passwordHash],
+            );
+          },
         },
       ],
     }),

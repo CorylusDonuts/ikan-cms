@@ -9,9 +9,11 @@ import type { AuthSystem } from '../src/auth/system.ts';
 import { anonymousCaller } from '../src/auth/caller.ts';
 import { SESSION_COOKIE, clearCookie, verifySession } from '../src/auth/session.ts';
 import { HttpError } from '../src/errors.ts';
-import type { Caller, Hooks } from '../src/types.ts';
+import type { Caller, Hook } from '../src/types.ts';
 import type { RequestContext, RouteDef } from '../src/http/router.ts';
 import { createAuthRoutes } from '../src/http/routes/auth.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
+import { createSystemHooks } from '../src/auth/system-hooks.ts';
 
 const SECRET = 'test-secret-0123456789abcdef';
 const SEED = { username: 'root', password: 'password123' };
@@ -73,16 +75,20 @@ function loginCtx(
 }
 
 async function setup(
-  opts: { basePath?: string; sessionTtlSec?: number; hooks?: Hooks } = {},
+  opts: { basePath?: string; sessionTtlSec?: number; hooks?: Hook[] } = {},
 ): Promise<{ sql: ReturnType<typeof makeDb>; auth: AuthSystem; routes: RouteDef[]; secret: string }> {
   const sql = makeDb();
   const versions = createVersionRegistry();
+  const hooks = createHookRegistry({
+    system: createSystemHooks({ sql, adminRole: 'admin' }),
+    user: opts.hooks ?? [],
+  });
   const auth = createAuthSystem({
     sql,
     versions,
     adminRole: 'admin',
     seedAdminUser: SEED,
-    ...(opts.hooks !== undefined ? { hooks: opts.hooks } : {}),
+    hooks,
   });
   await auth.migrate();
   const routes = createAuthRoutes({
@@ -90,6 +96,7 @@ async function setup(
     secret: SECRET,
     sessionTtlSec: opts.sessionTtlSec ?? 14400,
     basePath: opts.basePath ?? '/admin',
+    hooks,
   });
   return { sql, auth, routes, secret: SECRET };
 }
@@ -284,10 +291,52 @@ test('login validates body: missing/empty/non-string fields, invalid JSON, non-o
   );
 });
 
-test('onLogin role override is reflected in response, panel/access snapshot, and signed cookie payload', async () => {
-  const hooks: Hooks = {
-    onLogin: async () => ({ role: 'editor' }),
-  };
+test('login route dispatches auth.login hooks with caller/request metadata and no password exposure', async () => {
+  const caller = userCaller('visitor', '');
+  const seen: Array<{
+    request: Request | undefined;
+    caller: Caller | undefined;
+    inputKeys: string[];
+    identifier: string;
+    ctxKeys: string[];
+  }> = [];
+  const hooks: Hook[] = [
+    {
+      event: 'auth.login',
+      before: (ctx) => {
+        seen.push({
+          request: ctx.request,
+          caller: ctx.caller,
+          inputKeys: Object.keys(ctx.input).sort(),
+          identifier: ctx.input.identifier,
+          ctxKeys: Object.keys(ctx).sort(),
+        });
+      },
+    },
+  ];
+  const { routes } = await setup({ hooks });
+  const route = findRoute(routes, 'POST', 'auth/login');
+  const res = await route.handler(
+    loginCtx(routes, { identifier: 'root', password: SEED.password }, { caller }),
+  );
+  assert.equal(res.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.caller, caller);
+  assert.equal(seen[0]!.request?.url, 'http://localhost/auth/login');
+  assert.deepEqual(seen[0]!.inputKeys, ['identifier']);
+  assert.equal(seen[0]!.identifier, 'root');
+  assert.equal(seen[0]!.ctxKeys.some((key) => /password/i.test(key)), false);
+});
+
+test('auth.login after hook role override is reflected in response, panel/access snapshot, and signed cookie payload', async () => {
+  const hooks: Hook[] = [
+    {
+      event: 'auth.login',
+      after: (ctx) => {
+        ctx.result.role = 'editor';
+      },
+    },
+  ];
   const { sql, routes } = await setup({ hooks });
   await sql.run(
     'INSERT INTO _cms_roles (name, panel_access, table_permissions, folder_permissions) VALUES (?, ?, ?, ?)',
@@ -344,10 +393,15 @@ test('login response snapshots panel=false and role permissions for a role witho
   });
 });
 
-test('onLogin error propagates (unknown role override -> VALIDATION 400)', async () => {
-  const hooks: Hooks = {
-    onLogin: async () => ({ role: 'does-not-exist' }),
-  };
+test('auth.login after hook error propagates (unknown role override -> VALIDATION 400)', async () => {
+  const hooks: Hook[] = [
+    {
+      event: 'auth.login',
+      after: (ctx) => {
+        ctx.result.role = 'does-not-exist';
+      },
+    },
+  ];
   const { routes } = await setup({ hooks });
   await expectHttpError(
     () =>
@@ -373,6 +427,69 @@ test('logout returns 204 and clears the session cookie with Path=basePath (http,
   assert.ok(parts.includes('Path=/admin'));
   assert.ok(parts.includes('Max-Age=0'));
   assert.ok(!parts.includes('Secure'), 'http logout should not include Secure');
+});
+
+test('logout route dispatches auth.logout before/after hooks with caller and request', async () => {
+  const caller = userCaller('root', 'admin');
+  const seen: Array<{
+    phase: 'before' | 'after';
+    caller: Caller;
+    request: Request | undefined;
+    inputKeys: string[];
+  }> = [];
+  const hooks: Hook[] = [
+    {
+      event: 'auth.logout',
+      before: (ctx) => {
+        seen.push({
+          phase: 'before',
+          caller: ctx.caller,
+          request: ctx.request,
+          inputKeys: Object.keys(ctx.input),
+        });
+      },
+      after: (ctx) => {
+        seen.push({
+          phase: 'after',
+          caller: ctx.caller,
+          request: ctx.request,
+          inputKeys: Object.keys(ctx.input),
+        });
+      },
+    },
+  ];
+  const { routes } = await setup({ hooks });
+  const route = findRoute(routes, 'POST', 'auth/logout');
+  const res = await route.handler(
+    makeCtx(route, { method: 'POST', url: 'http://localhost/auth/logout', caller }),
+  );
+  assert.equal(res.status, 204);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.phase, 'before');
+  assert.equal(seen[1]!.phase, 'after');
+  for (const entry of seen) {
+    assert.equal(entry.caller, caller);
+    assert.equal(entry.request?.url, 'http://localhost/auth/logout');
+    assert.deepEqual(entry.inputKeys, []);
+  }
+});
+
+test('logout route auth.logout before hook can deny without clearing the cookie', async () => {
+  const hooks: Hook[] = [
+    {
+      event: 'auth.logout',
+      before: () => {
+        throw new HttpError(403, 'FORBIDDEN', 'logout denied');
+      },
+    },
+  ];
+  const { routes } = await setup({ hooks });
+  const route = findRoute(routes, 'POST', 'auth/logout');
+  await expectHttpError(
+    () => route.handler(makeCtx(route, { method: 'POST', url: 'http://localhost/auth/logout' })),
+    403,
+    'FORBIDDEN',
+  );
 });
 
 test('logout over https includes Secure to match login', async () => {
@@ -641,6 +758,67 @@ test('password success returns 204 and swaps the credential used for login', asy
   const payload = await verifySession(cookieToken(loginRes), SECRET);
   assert.equal(payload?.u, 'root');
   assert.equal(payload?.r, 'admin');
+});
+
+test('password route dispatches auth.password hooks with caller/request and no secret exposure', async () => {
+  const caller = userCaller('root', 'admin');
+  const seen: Array<{
+    phase: 'before' | 'after';
+    caller: Caller | undefined;
+    request: Request | undefined;
+    inputKeys: string[];
+    username: string;
+    newPassword: string;
+    ctxKeys: string[];
+  }> = [];
+  const hooks: Hook[] = [
+    {
+      event: 'auth.password',
+      before: (ctx) => {
+        seen.push({
+          phase: 'before',
+          caller: ctx.caller,
+          request: ctx.request,
+          inputKeys: Object.keys(ctx.input).sort(),
+          username: ctx.input.username,
+          newPassword: ctx.input.newPassword,
+          ctxKeys: Object.keys(ctx).sort(),
+        });
+      },
+      after: (ctx) => {
+        seen.push({
+          phase: 'after',
+          caller: ctx.caller,
+          request: ctx.request,
+          inputKeys: Object.keys(ctx.input).sort(),
+          username: ctx.input.username,
+          newPassword: ctx.input.newPassword,
+          ctxKeys: Object.keys(ctx).sort(),
+        });
+      },
+    },
+  ];
+  const { routes } = await setup({ hooks });
+  const route = findRoute(routes, 'POST', 'auth/password');
+  const res = await route.handler(
+    jsonCtx(
+      route,
+      { currentPassword: SEED.password, newPassword: 'newpassword123' },
+      { url: 'http://localhost/auth/password', caller },
+    ),
+  );
+  assert.equal(res.status, 204);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.phase, 'before');
+  assert.equal(seen[1]!.phase, 'after');
+  for (const entry of seen) {
+    assert.equal(entry.caller, caller);
+    assert.equal(entry.request?.url, 'http://localhost/auth/password');
+    assert.deepEqual(entry.inputKeys, ['newPassword', 'username']);
+    assert.equal(entry.username, 'root');
+    assert.equal(entry.newPassword, 'newpassword123');
+    assert.equal(entry.ctxKeys.some((key) => /password/i.test(key)), false);
+  }
 });
 
 test('createAuthRoutes returns exactly the 4 /auth routes with expected methods', async () => {

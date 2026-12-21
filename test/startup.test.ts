@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeBlob, makeDb, makeTestConfig } from './helpers/index.ts';
 import { HttpError } from '../src/errors.ts';
-import type { CmsConfig, StartupCtx, TableSpec } from '../src/types.ts';
+import type { CmsConfig, Hook, StartupCtx, TableSpec } from '../src/types.ts';
 import { createVersionRegistry } from '../src/core/versions.ts';
 import { createSchemaService } from '../src/core/schema/service.ts';
 import type { SchemaService } from '../src/core/schema/service.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
 import { createStartupGate } from '../src/core/startup.ts';
 
 function delay(ms: number): Promise<void> {
@@ -24,25 +25,33 @@ function withSchemaSpy(schema: SchemaService): { schema: SchemaService; calls: T
   return { schema: wrapped, calls };
 }
 
-test('ensureStarted runs systemMigrate before onStartup hooks, sequentially', async () => {
+function hooksFor(config: CmsConfig): ReturnType<typeof createHookRegistry> {
+  return createHookRegistry({ user: config.hooks ?? [] });
+}
+
+function startupHook(before: (ctx: { input: StartupCtx }) => Promise<void> | void): Hook {
+  return { event: 'lifecycle.startup', before };
+}
+
+test('ensureStarted runs systemMigrate before lifecycle.startup hooks, sequentially', async () => {
   const sql = makeDb();
   const blob = makeBlob();
   const events: string[] = [];
   const config = makeTestConfig({
     sql,
     blob,
-    onStartup: [
-      () => {
+    hooks: [
+      startupHook(() => {
         events.push('hook1:start');
         assert.ok(events.includes('migrate:end'));
         events.push('hook1:end');
-      },
-      async () => {
+      }),
+      startupHook(async () => {
         events.push('hook2:start');
         assert.ok(events.includes('hook1:end'));
         await delay(5);
         events.push('hook2:end');
-      },
+      }),
     ],
   });
   const schema = createSchemaService({ sql, versions: createVersionRegistry() });
@@ -54,6 +63,7 @@ test('ensureStarted runs systemMigrate before onStartup hooks, sequentially', as
       events.push('migrate:end');
     },
     schema,
+    hooks: hooksFor(config),
   });
 
   await gate.ensureStarted({});
@@ -67,7 +77,7 @@ test('ensureStarted runs systemMigrate before onStartup hooks, sequentially', as
   ]);
 });
 
-test('onStartup hooks are sequential and share one ctx with config fields', async () => {
+test('lifecycle.startup hooks are sequential and share one StartupCtx input', async () => {
   const sql = makeDb();
   const blob = makeBlob();
   const events: string[] = [];
@@ -75,17 +85,17 @@ test('onStartup hooks are sequential and share one ctx with config fields', asyn
   const config = makeTestConfig({
     sql,
     blob,
-    onStartup: [
-      async (ctx) => {
-        seen.push(ctx);
+    hooks: [
+      startupHook(async ({ input }) => {
+        seen.push(input);
         events.push('h1:start');
         await delay(10);
         events.push('h1:end');
-      },
-      (ctx) => {
-        seen.push(ctx);
+      }),
+      startupHook(({ input }) => {
+        seen.push(input);
         events.push('h2');
-      },
+      }),
     ],
   });
   const schema = createSchemaService({ sql, versions: createVersionRegistry() });
@@ -93,12 +103,13 @@ test('onStartup hooks are sequential and share one ctx with config fields', asyn
     getConfig: () => config,
     systemMigrate: async () => {},
     schema,
+    hooks: hooksFor(config),
   });
 
   await gate.ensureStarted('env');
   assert.deepEqual(events, ['h1:start', 'h1:end', 'h2']);
   assert.equal(seen.length, 2);
-  assert.equal(seen[0], seen[1]); // same ctx object
+  assert.equal(seen[0], seen[1]);
   assert.equal(seen[0]!.sql, sql);
   assert.equal(seen[0]!.blob, blob);
   assert.equal(seen[0]!.config, config);
@@ -114,16 +125,17 @@ test('StartupCtx.ensureSchema delegates to schema.ensureSchema and rejects _cms_
   const config = makeTestConfig({
     sql,
     blob,
-    onStartup: [
-      (ctx) => {
-        capturedCtxs.push(ctx);
-      },
+    hooks: [
+      startupHook(({ input }) => {
+        capturedCtxs.push(input);
+      }),
     ],
   });
   const gate = createStartupGate({
     getConfig: () => config,
     systemMigrate: async () => {},
     schema,
+    hooks: hooksFor(config),
   });
 
   await gate.ensureStarted(null);
@@ -146,7 +158,6 @@ test('StartupCtx.ensureSchema delegates to schema.ensureSchema and rejects _cms_
   const table = await schema.getTable('notes');
   assert.equal(table.name, 'notes');
 
-  // System-prefixed specs are rejected by the service (400 VALIDATION).
   await assert.rejects(
     () =>
       captured.ensureSchema([
@@ -159,7 +170,7 @@ test('StartupCtx.ensureSchema delegates to schema.ensureSchema and rejects _cms_
   assert.ok(!tables.includes('_cms_evil'));
 });
 
-test('ensureStarted works with no onStartup hooks configured', async () => {
+test('ensureStarted works with no hooks configured', async () => {
   let migrateCalls = 0;
   const config = makeTestConfig();
   const schema = createSchemaService({
@@ -185,11 +196,11 @@ test('ensureStarted failure resets the memo and retries on the next call', async
   let failHook = true;
   const env = { request: 'env' };
   const config = makeTestConfig({
-    onStartup: [
-      () => {
+    hooks: [
+      startupHook(() => {
         hookCalls++;
         if (failHook) throw new Error('hook boom');
-      },
+      }),
     ],
   });
   const schema = createSchemaService({
@@ -207,9 +218,9 @@ test('ensureStarted failure resets the memo and retries on the next call', async
       if (failMigrate) throw new Error('migrate boom');
     },
     schema,
+    hooks: hooksFor(config),
   });
 
-  // First run: systemMigrate rejects.
   await assert.rejects(() => gate.ensureStarted(env), (err: unknown) => {
     assert.ok(err instanceof Error);
     return err.message === 'migrate boom';
@@ -218,7 +229,6 @@ test('ensureStarted failure resets the memo and retries on the next call', async
   assert.equal(migrateCalls, 1);
   assert.equal(hookCalls, 0);
 
-  // Second run: migration succeeds, hook rejects. Memo was reset -> config resolved again.
   failMigrate = false;
   await assert.rejects(() => gate.ensureStarted(env), (err: unknown) => {
     assert.ok(err instanceof Error);
@@ -228,14 +238,12 @@ test('ensureStarted failure resets the memo and retries on the next call', async
   assert.equal(migrateCalls, 2);
   assert.equal(hookCalls, 1);
 
-  // Third run: succeeds.
   failHook = false;
   await gate.ensureStarted(env);
   assert.equal(getConfigCalls, 3);
   assert.equal(migrateCalls, 3);
   assert.equal(hookCalls, 2);
 
-  // Successful run is memoized: later calls do not rerun anything.
   await gate.ensureStarted(env);
   assert.equal(getConfigCalls, 3);
   assert.equal(migrateCalls, 3);
@@ -249,11 +257,11 @@ test('concurrent ensureStarted calls share one promise and getConfig runs once',
   const seenEnvs: unknown[] = [];
   const envObj = { id: 'env-1' };
   const config = makeTestConfig({
-    onStartup: [
-      async () => {
+    hooks: [
+      startupHook(async () => {
         hookCalls++;
         await delay(10);
-      },
+      }),
     ],
   });
   const schema = createSchemaService({
@@ -271,6 +279,7 @@ test('concurrent ensureStarted calls share one promise and getConfig runs once',
       await delay(10);
     },
     schema,
+    hooks: hooksFor(config),
   });
 
   const p1 = gate.ensureStarted(envObj);
@@ -286,7 +295,6 @@ test('concurrent ensureStarted calls share one promise and getConfig runs once',
   assert.equal(seenEnvs.length, 1);
   assert.equal(seenEnvs[0], envObj);
 
-  // Resolved gate stays memoized.
   await gate.ensureStarted(envObj);
   assert.equal(getConfigCalls, 1);
   assert.equal(migrateCalls, 1);
@@ -300,10 +308,10 @@ test('migrate resolves config and runs systemMigrate only (no hooks, not memoize
   let migrateCalls = 0;
   let hookCalls = 0;
   const config = makeTestConfig({
-    onStartup: [
-      () => {
+    hooks: [
+      startupHook(() => {
         hookCalls++;
-      },
+      }),
     ],
   });
   const schema = createSchemaService({
@@ -321,6 +329,7 @@ test('migrate resolves config and runs systemMigrate only (no hooks, not memoize
       seenConfigs.push(c);
     },
     schema,
+    hooks: hooksFor(config),
   });
 
   const env = { a: 1 };
@@ -335,7 +344,6 @@ test('migrate resolves config and runs systemMigrate only (no hooks, not memoize
   assert.equal(seenConfigs[0], config);
   assert.equal(seenConfigs[1], config);
 
-  // migrate failure propagates and does not poison later calls.
   let fail = true;
   const failingGate = createStartupGate({
     getConfig: () => config,
@@ -343,12 +351,12 @@ test('migrate resolves config and runs systemMigrate only (no hooks, not memoize
       if (fail) throw new Error('migrate failed');
     },
     schema,
+    hooks: hooksFor(config),
   });
   await assert.rejects(() => failingGate.migrate(env), /migrate failed/);
   fail = false;
   await failingGate.migrate(env);
 
-  // migrate does not mark the gate as started: ensureStarted still runs migration + hooks.
   await gate.ensureStarted(env);
   assert.equal(getConfigCalls, 3);
   assert.equal(migrateCalls, 3);

@@ -1,8 +1,10 @@
-// Caller construction and request resolution. See PLAN.md §4.7.
+// Caller construction and request resolution. See HOOKS_PLAN.md §3.4.
 
-import type { Caller, Hooks, RoleAccess, RolePermissions } from '../types.ts';
+import type { Caller, HookEventInput, RoleAccess, RolePermissions } from '../types.ts';
 import type { AuthSystem } from './system.ts';
 import { SESSION_COOKIE, parseCookies, verifySession } from './session.ts';
+import { runHookEvent } from '../core/hooks.ts';
+import type { HookRegistry } from '../core/hooks.ts';
 
 export const PUBLIC_ROLE = '';
 
@@ -47,33 +49,38 @@ async function anonymousFromAuth(auth: AuthSystem): Promise<Caller> {
 
 export async function resolveCaller(
   req: Request,
-  deps: { auth: AuthSystem; hooks?: Hooks; secret: string },
+  deps: { auth: AuthSystem; hooks?: HookRegistry; secret: string },
 ): Promise<Caller> {
   const { auth, hooks, secret } = deps;
+  const input: HookEventInput<'auth.authenticate'> = {};
 
-  if (hooks?.authenticate !== undefined) {
-    const caller = await hooks.authenticate(req);
-    if (caller !== null && caller !== undefined) return caller;
-    return anonymousFromAuth(auth);
-  }
+  const resolved = await runHookEvent(
+    hooks,
+    undefined,
+    'auth.authenticate',
+    { request: req },
+    input,
+    async (finalInput) => {
+      if (finalInput.caller !== undefined) return finalInput.caller;
 
-  const cookies = parseCookies(req.headers.get('cookie'));
-  const token = cookies[SESSION_COOKIE];
-  if (typeof token !== 'string' || token.length === 0) {
-    return anonymousFromAuth(auth);
-  }
+      const cookies = parseCookies(req.headers.get('cookie'));
+      const token = cookies[SESSION_COOKIE];
+      if (typeof token !== 'string' || token.length === 0) return null;
 
-  const payload = await verifySession(token, secret);
-  if (payload === null) {
-    return anonymousFromAuth(auth);
-  }
+      const payload = await verifySession(token, secret);
+      if (payload === null) return null;
 
-  const access = await auth.accessFor(payload.r);
-  return {
-    username: payload.u,
-    role: payload.r,
-    system: false,
-    panel: access.panel === true,
-    permissions: access.permissions,
-  };
+      const access = await auth.accessFor(payload.r);
+      return {
+        username: payload.u,
+        role: payload.r,
+        system: false,
+        panel: access.panel === true,
+        permissions: access.permissions,
+      };
+    },
+  );
+
+  if (resolved === null) return anonymousFromAuth(auth);
+  return resolved;
 }

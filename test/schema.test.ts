@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { makeDb } from './helpers/index.ts';
+import { makeDb, makeCaller, fullPermissions } from './helpers/index.ts';
 import { HttpError } from '../src/errors.ts';
-import type { SqlDriver, TableSpec } from '../src/types.ts';
+import type { CallCtx, SqlDriver, TableSpec } from '../src/types.ts';
 import { createVersionRegistry } from '../src/core/versions.ts';
 import { ensureSchema, createSchemaService } from '../src/core/schema/service.ts';
 import { SYSTEM_PREFIX } from '../src/core/schema/ddl.ts';
+
+const ctx: CallCtx = { caller: makeCaller('admin', fullPermissions()) };
 
 type Counts = {
   all: number;
@@ -403,7 +405,7 @@ test('createTable validates, rejects duplicates/system names, bumps version and 
       { name: 'name', type: 'TEXT', notNull: true },
     ],
     indexes: [{ columns: ['name'] }],
-  });
+  }, ctx);
   assert.equal(versions.get('widgets'), 2);
   assert.deepEqual(created.columns.map((c) => c.name), ['id', 'name']);
   assert.deepEqual(created.indexes.map((i) => i.name), ['widgets_name_idx']);
@@ -418,7 +420,7 @@ test('createTable validates, rejects duplicates/system names, bumps version and 
     service.createTable({
       name: 'widgets',
       columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-    }),
+    }, ctx),
     409,
     'CONFLICT',
   );
@@ -426,7 +428,7 @@ test('createTable validates, rejects duplicates/system names, bumps version and 
     service.createTable({
       name: '_cms_evil',
       columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-    }),
+    }, ctx),
     400,
     'VALIDATION',
   );
@@ -434,7 +436,7 @@ test('createTable validates, rejects duplicates/system names, bumps version and 
     service.createTable({
       name: 'select',
       columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-    }),
+    }, ctx),
     400,
     'VALIDATION',
   );
@@ -442,7 +444,7 @@ test('createTable validates, rejects duplicates/system names, bumps version and 
     service.createTable({
       name: 'bad',
       columns: [{ name: 'id', type: 'VARCHAR' }],
-    }),
+    }, ctx),
     400,
     'VALIDATION',
   );
@@ -457,16 +459,16 @@ test('dropTable maps system/missing/existing and drops from list cache', async (
   await service.createTable({
     name: 'doomed',
     columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-  });
+  }, ctx);
   const listed = await service.listAllSchemas();
   assert.equal(listed.length, 1);
   assert.equal(versions.get('doomed'), 2);
 
-  await expectHttpError(service.dropTable('_cms_users'), 400, 'VALIDATION');
-  await expectHttpError(service.dropTable('sqlite_master'), 400, 'VALIDATION');
-  await expectHttpError(service.dropTable('nope'), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropTable('_cms_users', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropTable('sqlite_master', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropTable('nope', ctx), 404, 'NOT_FOUND');
 
-  await service.dropTable('doomed');
+  await service.dropTable('doomed', ctx);
   assert.equal(versions.get('doomed'), 3);
   await expectHttpError(service.getTable('doomed'), 404, 'NOT_FOUND');
   assert.deepEqual(await service.listAllSchemas(), []);
@@ -483,7 +485,7 @@ test('addColumn validates table/spec, maps 404/409/SQL errors and bumps version'
       { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
       { name: 'title', type: 'TEXT' },
     ],
-  });
+  }, ctx);
   assert.equal(versions.get('items'), 2);
 
   const updated = await service.addColumn('items', {
@@ -491,40 +493,40 @@ test('addColumn validates table/spec, maps 404/409/SQL errors and bumps version'
     type: 'boolean',
     notNull: true,
     default: true,
-  });
+  }, ctx);
   assert.equal(versions.get('items'), 3);
   assert.equal(updated.columns.find((c) => c.name === 'active')!.type, 'INTEGER');
   assert.equal(updated.columns.find((c) => c.name === 'active')!.default, '1');
 
   await expectHttpError(
-    service.addColumn('items', { name: 'active', type: 'INTEGER' }),
+    service.addColumn('items', { name: 'active', type: 'INTEGER' }, ctx),
     409,
     'CONFLICT',
   );
   await expectHttpError(
-    service.addColumn('missing', { name: 'x', type: 'TEXT' }),
+    service.addColumn('missing', { name: 'x', type: 'TEXT' }, ctx),
     404,
     'NOT_FOUND',
   );
   await expectHttpError(
-    service.addColumn('items', { name: 'bad', type: 'VARCHAR' }),
+    service.addColumn('items', { name: 'bad', type: 'VARCHAR' }, ctx),
     400,
     'VALIDATION',
   );
   await expectHttpError(
-    service.addColumn('items', { name: 'select', type: 'TEXT' }),
+    service.addColumn('items', { name: 'select', type: 'TEXT' }, ctx),
     400,
     'VALIDATION',
   );
   await expectHttpError(
-    service.addColumn('_cms_roles', { name: 'x', type: 'TEXT' }),
+    service.addColumn('_cms_roles', { name: 'x', type: 'TEXT' }, ctx),
     400,
     'VALIDATION',
   );
 
   // SQLite rejects ADD COLUMN ... UNIQUE -> mapped to VALIDATION 400.
   await expectHttpError(
-    service.addColumn('items', { name: 'uniq', type: 'TEXT', unique: true }),
+    service.addColumn('items', { name: 'uniq', type: 'TEXT', unique: true }, ctx),
     400,
     'VALIDATION',
   );
@@ -545,21 +547,21 @@ test('dropColumn maps missing table/column, SQL errors and bumps version', async
       { name: 'slug', type: 'TEXT', unique: true },
       { name: 'body', type: 'TEXT' },
     ],
-  });
+  }, ctx);
   assert.equal(versions.get('docs'), 2);
 
-  await expectHttpError(service.dropColumn('missing', 'x'), 404, 'NOT_FOUND');
-  await expectHttpError(service.dropColumn('docs', 'nope'), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropColumn('missing', 'x', ctx), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropColumn('docs', 'nope', ctx), 404, 'NOT_FOUND');
 
-  const afterDrop = await service.dropColumn('docs', 'body');
+  const afterDrop = await service.dropColumn('docs', 'body', ctx);
   assert.equal(versions.get('docs'), 3);
   assert.deepEqual(afterDrop.columns.map((c) => c.name), ['id', 'slug']);
 
   // SQLite refuses to drop the unique column -> mapped to VALIDATION 400.
-  await expectHttpError(service.dropColumn('docs', 'slug'), 400, 'VALIDATION');
+  await expectHttpError(service.dropColumn('docs', 'slug', ctx), 400, 'VALIDATION');
   assert.equal(versions.get('docs'), 3);
 
-  await expectHttpError(service.dropColumn('_cms_users', 'password_hash'), 400, 'VALIDATION');
+  await expectHttpError(service.dropColumn('_cms_users', 'password_hash', ctx), 400, 'VALIDATION');
 });
 
 test('createIndex creates named/default index, rejects duplicates, bumps version', async () => {
@@ -575,13 +577,13 @@ test('createIndex creates named/default index, rejects duplicates, bumps version
       { name: 'title', type: 'TEXT' },
       { name: 'author', type: 'TEXT' },
     ],
-  });
+  }, ctx);
   assert.equal(versions.get('articles'), 2);
 
   const withIndex = await service.createIndex('articles', {
     columns: ['title', 'author'],
     unique: true,
-  });
+  }, ctx);
   assert.equal(versions.get('articles'), 3);
   assert.ok(
     withIndex.indexes.some(
@@ -591,45 +593,45 @@ test('createIndex creates named/default index, rejects duplicates, bumps version
 
   // Duplicate name.
   await expectHttpError(
-    service.createIndex('articles', { name: 'articles_title_author_idx', columns: ['title'] }),
+    service.createIndex('articles', { name: 'articles_title_author_idx', columns: ['title'] }, ctx),
     409,
     'CONFLICT',
   );
   // Duplicate unique + column set with a different name.
   await expectHttpError(
-    service.createIndex('articles', { name: 'other_name', columns: ['author', 'title'], unique: true }),
+    service.createIndex('articles', { name: 'other_name', columns: ['author', 'title'], unique: true }, ctx),
     409,
     'CONFLICT',
   );
   // Same columns but non-unique is allowed.
-  const normal = await service.createIndex('articles', { columns: ['author', 'title'] });
+  const normal = await service.createIndex('articles', { columns: ['author', 'title'] }, ctx);
   assert.equal(versions.get('articles'), 4);
   assert.ok(normal.indexes.some((i) => i.name === 'articles_author_title_idx' && !i.unique));
 
   // Inline UNIQUE column produces an autoindex matched as equivalent.
   await expectHttpError(
-    service.createIndex('articles', { name: 'slug_uniq', columns: ['slug'], unique: true }),
+    service.createIndex('articles', { name: 'slug_uniq', columns: ['slug'], unique: true }, ctx),
     409,
     'CONFLICT',
   );
 
   await expectHttpError(
-    service.createIndex('missing', { columns: ['id'] }),
+    service.createIndex('missing', { columns: ['id'] }, ctx),
     404,
     'NOT_FOUND',
   );
   await expectHttpError(
-    service.createIndex('articles', { columns: ['does_not_exist'] }),
+    service.createIndex('articles', { columns: ['does_not_exist'] }, ctx),
     400,
     'VALIDATION',
   );
   await expectHttpError(
-    service.createIndex('articles', { columns: [] }),
+    service.createIndex('articles', { columns: [] }, ctx),
     400,
     'VALIDATION',
   );
   await expectHttpError(
-    service.createIndex('articles', { name: 'select', columns: ['title'] }),
+    service.createIndex('articles', { name: 'select', columns: ['title'] }, ctx),
     400,
     'VALIDATION',
   );
@@ -840,7 +842,7 @@ test('listAllSchemas({ includeSystem: true }) includes _cms_* tables, excludes s
   await service.createTable({
     name: 'gamma',
     columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-  });
+  }, ctx);
   spy.reset();
   const afterCreate = await service.listAllSchemas({ includeSystem: true });
   assert.deepEqual(
@@ -982,7 +984,7 @@ test('partial indexes never satisfy full index specs; expression indexes are omi
     name: 'docs_slug_full',
     columns: ['slug'],
     unique: true,
-  });
+  }, ctx);
   assert.ok(withFull.indexes.some((i) => i.name === 'docs_slug_full' && i.unique));
   assert.ok(withFull.indexes.some((i) => i.name === 'docs_slug_partial' && i.partial));
 
@@ -1013,21 +1015,21 @@ test('global index name collisions return 409 in createIndex/createTable/ensureS
     name: 'alpha',
     columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
     indexes: [{ name: 'shared_idx', columns: ['id'] }],
-  });
+  }, ctx);
   await service.createTable({
     name: 'beta',
     columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-  });
+  }, ctx);
 
   spy.reset();
   await expectHttpError(
-    service.createIndex('beta', { name: 'shared_idx', columns: ['id'] }),
+    service.createIndex('beta', { name: 'shared_idx', columns: ['id'] }, ctx),
     409,
     'CONFLICT',
   );
   assert.equal(spy.counts.exec, 0);
   await expectHttpError(
-    service.createIndex('beta', { name: 'SHARED_IDX', columns: ['id'] }),
+    service.createIndex('beta', { name: 'SHARED_IDX', columns: ['id'] }, ctx),
     409,
     'CONFLICT',
   );
@@ -1045,7 +1047,7 @@ test('global index name collisions return 409 in createIndex/createTable/ensureS
         { name: 'gamma_new_idx', columns: ['id'] },
         { name: 'shared_idx', columns: ['id'] },
       ],
-    }),
+    }, ctx),
     409,
     'CONFLICT',
   );
@@ -1093,7 +1095,7 @@ test('createTable mid-flight failure drops the new table, bumps version and clea
   await service.createTable({
     name: 'taken',
     columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
-  });
+  }, ctx);
   assert.deepEqual((await service.listAllSchemas()).map((t) => t.name), ['taken']);
   assert.equal(versions.get('tnew'), 1);
 
@@ -1103,7 +1105,7 @@ test('createTable mid-flight failure drops the new table, bumps version and clea
       name: 'tnew',
       columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }],
       indexes: [{ name: 'taken', columns: ['id'] }],
-    }),
+    }, ctx),
     400,
     'VALIDATION',
   );
@@ -1228,8 +1230,8 @@ test('dropIndex drops an index, bumps version, invalidates schema cache, returns
       { name: 'slug', type: 'TEXT', unique: true },
       { name: 'title', type: 'TEXT' },
     ],
-  });
-  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] });
+  }, ctx);
+  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] }, ctx);
 
   // Warm schema cache and verify repeated getTable does no introspection.
   await service.getTable('articles');
@@ -1239,7 +1241,7 @@ test('dropIndex drops an index, bumps version, invalidates schema cache, returns
 
   const before = versions.get('articles');
   spy.reset();
-  const after = await service.dropIndex('articles', 'articles_title_idx');
+  const after = await service.dropIndex('articles', 'articles_title_idx', ctx);
   assert.equal(versions.get('articles'), before + 1);
   assert.equal(
     after.indexes.some((idx) => idx.name.toLowerCase() === 'articles_title_idx'),
@@ -1259,11 +1261,11 @@ test('dropIndex drops an index, bumps version, invalidates schema cache, returns
   const recreated = await service.createIndex('articles', {
     name: 'articles_title_idx',
     columns: ['title'],
-  });
+  }, ctx);
   assert.ok(recreated.indexes.some((idx) => idx.name === 'articles_title_idx'));
 
   // Index lookup is case-insensitive; the canonical stored name is dropped.
-  const lower = await service.dropIndex('articles', 'ARTICLES_TITLE_IDX');
+  const lower = await service.dropIndex('articles', 'ARTICLES_TITLE_IDX', ctx);
   assert.equal(
     lower.indexes.some((idx) => idx.name.toLowerCase() === 'articles_title_idx'),
     false,
@@ -1282,16 +1284,16 @@ test('dropIndex guards: system tables, internal/invalid identifiers, missing tab
       { name: 'slug', type: 'TEXT', unique: true },
       { name: 'title', type: 'TEXT' },
     ],
-  });
+  }, ctx);
   await service.createTable({
     name: 'other',
     columns: [
       { name: 'id', type: 'INTEGER', primaryKey: true },
       { name: 'label', type: 'TEXT' },
     ],
-  });
-  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] });
-  await service.createIndex('other', { name: 'other_label_idx', columns: ['label'] });
+  }, ctx);
+  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] }, ctx);
+  await service.createIndex('other', { name: 'other_label_idx', columns: ['label'] }, ctx);
 
   const schema = await service.getTable('articles');
   const autoindex = schema.indexes.find((idx) => idx.name.toLowerCase().startsWith('sqlite_'));
@@ -1300,23 +1302,23 @@ test('dropIndex guards: system tables, internal/invalid identifiers, missing tab
   spy.reset();
 
   // System table -> 400 before touching the driver.
-  await expectHttpError(service.dropIndex('_cms_users', 'x'), 400, 'VALIDATION');
-  await expectHttpError(service.dropIndex('sqlite_master', 'x'), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('_cms_users', 'x', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('sqlite_master', 'x', ctx), 400, 'VALIDATION');
   // Internal SQLite index names -> 400.
-  await expectHttpError(service.dropIndex('articles', autoindex.name), 400, 'VALIDATION');
-  await expectHttpError(service.dropIndex('articles', 'sqlite_autoindex_articles_1'), 400, 'VALIDATION');
-  await expectHttpError(service.dropIndex('articles', 'sqlite_custom'), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('articles', autoindex.name, ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('articles', 'sqlite_autoindex_articles_1', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('articles', 'sqlite_custom', ctx), 400, 'VALIDATION');
   // Invalid identifiers / reserved keywords -> 400.
-  await expectHttpError(service.dropIndex('bad-name', 'articles_title_idx'), 400, 'VALIDATION');
-  await expectHttpError(service.dropIndex('articles', 'bad-name'), 400, 'VALIDATION');
-  await expectHttpError(service.dropIndex('articles', 'select'), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('bad-name', 'articles_title_idx', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('articles', 'bad-name', ctx), 400, 'VALIDATION');
+  await expectHttpError(service.dropIndex('articles', 'select', ctx), 400, 'VALIDATION');
   assert.equal(spy.counts.introspectTable, 0);
   assert.equal(spy.counts.exec, 0);
 
   // Missing table / missing index / index belonging to another table -> 404.
-  await expectHttpError(service.dropIndex('missing', 'articles_title_idx'), 404, 'NOT_FOUND');
-  await expectHttpError(service.dropIndex('articles', 'nope_idx'), 404, 'NOT_FOUND');
-  await expectHttpError(service.dropIndex('articles', 'other_label_idx'), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropIndex('missing', 'articles_title_idx', ctx), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropIndex('articles', 'nope_idx', ctx), 404, 'NOT_FOUND');
+  await expectHttpError(service.dropIndex('articles', 'other_label_idx', ctx), 404, 'NOT_FOUND');
   assert.equal(spy.counts.exec, 0);
   assert.equal(versions.get('articles'), version);
 
@@ -1352,13 +1354,13 @@ test('dropIndex maps SQLite DROP errors to VALIDATION 400 and keeps version/inde
       { name: 'id', type: 'INTEGER', primaryKey: true },
       { name: 'title', type: 'TEXT' },
     ],
-  });
-  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] });
+  }, ctx);
+  await service.createIndex('articles', { name: 'articles_title_idx', columns: ['title'] }, ctx);
   const version = versions.get('articles');
 
   failDrop = true;
   const err = await expectHttpError(
-    service.dropIndex('articles', 'articles_title_idx'),
+    service.dropIndex('articles', 'articles_title_idx', ctx),
     400,
     'VALIDATION',
   );

@@ -1,20 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFileService } from '../src/files/service.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
 import { HttpError } from '../src/errors.ts';
 import { createMemoryBlob, fullPermissions, makeCaller } from './helpers/index.ts';
 import type {
+  BeforeCtx,
   BlobMeta,
   BlobObject,
   BlobStore,
   CallCtx,
   Caller,
-  FileAccessCtx,
-  Hooks,
+  Hook,
+  HookEvent,
   RolePermissions,
 } from '../src/types.ts';
 
 const encoder = new TextEncoder();
+
+type FilesEvent = Extract<HookEvent, `files.${string}`>;
+type FileHookCtx = BeforeCtx<FilesEvent>;
+
+function filesHook(before: (ctx: FileHookCtx) => Promise<void> | void): Hook {
+  return {
+    event: 'files.*',
+    before,
+  } as Extract<Hook, { event: 'files.*' }>;
+}
 
 function anonCaller(permissions?: RolePermissions): Caller {
   return {
@@ -548,12 +560,17 @@ test('list normalizes dir prefix before permission check, hook, and blob.list', 
       return { items: [], prefixes: [], cursor: null };
     },
   };
-  const hookCtxs: FileAccessCtx[] = [];
-  const hooks: Hooks = {
-    onFileAccess(ctx) {
-      hookCtxs.push(ctx);
-    },
-  };
+  const hookCtxs: BeforeCtx<'files.list'>[] = [];
+  const hooks = createHookRegistry({
+    user: [
+      {
+        event: 'files.list',
+        before(ctx) {
+          hookCtxs.push(ctx);
+        },
+      },
+    ],
+  });
   const files = createFileService({ blob, hooks });
   const caller = makeCaller('', fullPermissions());
   await files.list('/media', {}, ctxOf(caller));
@@ -562,27 +579,46 @@ test('list normalizes dir prefix before permission check, hook, and blob.list', 
 
   assert.deepEqual(seenPrefixes, ['media/', 'media/', '']);
   assert.deepEqual(
-    hookCtxs.map((h) => [h.op, h.prefix]),
+    hookCtxs.map((h) => [h.event, h.input.prefix]),
     [
-      ['list', 'media/'],
-      ['list', 'media/'],
-      ['list', ''],
+      ['files.list', 'media/'],
+      ['files.list', 'media/'],
+      ['files.list', ''],
     ],
   );
   for (const h of hookCtxs) {
-    assert.equal(h.key, undefined);
+    assert.equal('key' in h.input, false);
     assert.equal(h.caller, caller);
   }
 });
 
-test('onFileAccess is called after permission checks with normalized key and op', async () => {
+test('file hooks are called after permission checks with normalized key and event', async () => {
   const blob = createMemoryBlob();
-  const hookCtxs: FileAccessCtx[] = [];
-  const hooks: Hooks = {
-    onFileAccess(ctx) {
-      hookCtxs.push(ctx);
-    },
-  };
+  const hookCtxs: Array<
+    BeforeCtx<'files.write'> | BeforeCtx<'files.read'> | BeforeCtx<'files.delete'>
+  > = [];
+  const hooks = createHookRegistry({
+    user: [
+      {
+        event: 'files.write',
+        before(ctx) {
+          hookCtxs.push(ctx);
+        },
+      },
+      {
+        event: 'files.read',
+        before(ctx) {
+          hookCtxs.push(ctx);
+        },
+      },
+      {
+        event: 'files.delete',
+        before(ctx) {
+          hookCtxs.push(ctx);
+        },
+      },
+    ],
+  });
   const files = createFileService({ blob, hooks });
   const caller = makeCaller('', fullPermissions());
   const request = new Request('https://example.test/admin/files/media/a.txt');
@@ -594,21 +630,27 @@ test('onFileAccess is called after permission checks with normalized key and op'
   await files.delete('media/a.txt', ctx);
 
   assert.deepEqual(
-    hookCtxs.map((h) => h.op),
-    ['write', 'read', 'read', 'delete'],
+    hookCtxs.map((h) => h.event),
+    ['files.write', 'files.read', 'files.read', 'files.delete'],
+  );
+  assert.deepEqual(
+    hookCtxs
+      .filter((h): h is BeforeCtx<'files.read'> => h.event === 'files.read')
+      .map((h) => h.input.kind),
+    ['head', 'get'],
   );
   for (const h of hookCtxs) {
-    assert.equal(h.key, 'media/a.txt');
-    assert.equal(h.prefix, undefined);
+    assert.equal(h.input.key, 'media/a.txt');
+    assert.equal('prefix' in h.input, false);
     assert.equal(h.caller, caller);
     assert.equal(h.request, request);
   }
 });
 
-test('permission denial happens before onFileAccess hook', async () => {
-  const hookCtxs: FileAccessCtx[] = [];
+test('permission denial happens before files.* hook', async () => {
+  const hookCtxs: FileHookCtx[] = [];
   const blob = createMemoryBlob();
-  const files = createFileService({ blob, hooks: { onFileAccess: (c) => void hookCtxs.push(c) } });
+  const files = createFileService({ blob, hooks: createHookRegistry({ user: [filesHook((c) => void hookCtxs.push(c))] }) });
   const deniedCtx = ctxOf(authCaller());
 
   await rejectsHttp(files.head('a.txt', deniedCtx), 403, 'FORBIDDEN');
@@ -626,15 +668,17 @@ test('permission denial happens before onFileAccess hook', async () => {
   assert.equal(hookCtxs.length, 0);
 });
 
-test('onFileAccess throwing HttpError denies the operation before any blob op', async () => {
+test('files.* before throwing HttpError denies the operation before any blob op', async () => {
   const base = createMemoryBlob();
   const { blob, calls } = spyBlob(base);
   const error = new HttpError(403, 'FORBIDDEN', 'blocked by hook');
-  const hooks: Hooks = {
-    onFileAccess() {
-      throw error;
-    },
-  };
+  const hooks = createHookRegistry({
+    user: [
+      filesHook(() => {
+        throw error;
+      }),
+    ],
+  });
   const files = createFileService({ blob, hooks });
   const ctx = ctxOf(makeCaller('', fullPermissions()));
 
@@ -976,15 +1020,20 @@ test('move permission matrix: source read+delete, destination write; anon 401 vs
   assert.equal(await files.head('dest/c.txt', seeder), null);
 });
 
-test('move invokes onFileAccess once with op move/key/to and denial stops blob ops', async () => {
+test('move invokes files.move once with input from/to and denial stops blob ops', async () => {
   const base = createMemoryBlob();
   const { blob, calls } = spyBlob(base);
-  const seen: FileAccessCtx[] = [];
-  const hooks: Hooks = {
-    onFileAccess(hookCtx) {
-      seen.push(hookCtx);
-    },
-  };
+  const seen: BeforeCtx<'files.move'>[] = [];
+  const hooks = createHookRegistry({
+    user: [
+      {
+        event: 'files.move',
+        before(hookCtx) {
+          seen.push(hookCtx);
+        },
+      },
+    ],
+  });
   const files = createFileService({ blob, hooks });
   const caller = makeCaller('', fullPermissions());
   const request = new Request('https://example.test/files/move');
@@ -998,12 +1047,13 @@ test('move invokes onFileAccess once with op move/key/to and denial stops blob o
   assert.equal(meta.key, 'dest.txt');
   assert.equal(seen.length, 1);
   const hookCtx = seen[0]!;
-  assert.equal(hookCtx.op, 'move');
-  assert.equal(hookCtx.key, 'src.txt');
-  assert.equal(hookCtx.to, 'dest.txt');
+  assert.equal(hookCtx.event, 'files.move');
+  assert.equal(hookCtx.input.from, 'src.txt');
+  assert.equal(hookCtx.input.to, 'dest.txt');
   assert.equal(hookCtx.caller, caller);
   assert.equal(hookCtx.request, request);
-  assert.equal(hookCtx.prefix, undefined);
+  assert.equal('key' in hookCtx.input, false);
+  assert.equal('prefix' in hookCtx.input, false);
   assert.ok(calls.some((c) => c.method === 'put' && c.args[0] === 'dest.txt'));
   assert.ok(calls.some((c) => c.method === 'delete' && c.args[0] === 'src.txt'));
 
@@ -1013,11 +1063,16 @@ test('move invokes onFileAccess once with op move/key/to and denial stops blob o
   await base2.put('src.txt', encoder.encode('s'), { contentType: 'text/plain' });
   const blocking = createFileService({
     blob: spy2.blob,
-    hooks: {
-      onFileAccess() {
-        throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.move',
+          before() {
+            throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
+          },
+        },
+      ],
+    }),
   });
   await rejectsHttp(
     blocking.move('src.txt', 'dest.txt', {}, ctxOf(caller)),
@@ -1114,14 +1169,19 @@ test('move falls back to head after put and returns minimal meta if still missin
 test('put without preconditions does not head; conditional put heads without read permission and rejects before put', async () => {
   const base = createMemoryBlob();
   const spy = spyBlob(base);
-  const hookCtxs: FileAccessCtx[] = [];
+  const hookCtxs: BeforeCtx<'files.write'>[] = [];
   const files = createFileService({
     blob: spy.blob,
-    hooks: {
-      onFileAccess(c) {
-        hookCtxs.push(c);
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.write',
+          before(c) {
+            hookCtxs.push(c);
+          },
+        },
+      ],
+    }),
   });
   const full = ctxOf(makeCaller('', fullPermissions()));
   await files.put('plain.txt', encoder.encode('x'), {}, full);
@@ -1143,7 +1203,8 @@ test('put without preconditions does not head; conditional put heads without rea
   );
   assert.equal(spy.calls[0]!.args[0], 'pre/a.txt');
   assert.equal(hookCtxs.length, 1);
-  assert.equal(hookCtxs[0]!.op, 'write');
+  assert.equal(hookCtxs[0]!.event, 'files.write');
+  assert.equal(hookCtxs[0]!.input.key, 'pre/a.txt');
   const unchanged = await files.get('pre/a.txt', full);
   assert.ok(unchanged);
   assert.equal(await readText(unchanged.body), 'v1');
@@ -1335,12 +1396,12 @@ test('movePrefix RBAC preflight per key: source read+delete, destination write, 
   assert.ok(await base.head('dest/private/b.txt'));
 });
 
-test('movePrefix calls onFileAccess once per plan before any write; hook denial aborts whole batch', async () => {
+test('movePrefix runs files.move before once per plan before any write; hook denial aborts whole batch', async () => {
   const base = createMemoryBlob();
   await base.put('src/a.txt', encoder.encode('a'), { contentType: 'text/plain' });
   await base.put('src/b.txt', encoder.encode('b'), { contentType: 'text/plain' });
   const events: string[] = [];
-  const hookCtxs: FileAccessCtx[] = [];
+  const hookCtxs: BeforeCtx<'files.move'>[] = [];
   const blob: BlobStore = {
     ...base,
     put(key, body, meta) {
@@ -1356,12 +1417,17 @@ test('movePrefix calls onFileAccess once per plan before any write; hook denial 
   const request = new Request('https://example.test/files/move');
   const files = createFileService({
     blob,
-    hooks: {
-      onFileAccess(c) {
-        hookCtxs.push(c);
-        events.push(`hook:${c.op}:${c.key ?? ''}`);
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.move',
+          before(c) {
+            hookCtxs.push(c);
+            events.push(`hook:move:${c.input.from}`);
+          },
+        },
+      ],
+    }),
   });
 
   const result = await files.movePrefix('src/', 'dest/', {}, ctxOf(caller, request));
@@ -1375,12 +1441,16 @@ test('movePrefix calls onFileAccess once per plan before any write; hook denial 
     'delete:src/b.txt',
   ]);
   assert.deepEqual(
-    hookCtxs.map((h) => [h.op, h.key, h.to, h.prefix]),
+    hookCtxs.map((h) => [h.event, h.input.from, h.input.to]),
     [
-      ['move', 'src/a.txt', 'dest/a.txt', undefined],
-      ['move', 'src/b.txt', 'dest/b.txt', undefined],
+      ['files.move', 'src/a.txt', 'dest/a.txt'],
+      ['files.move', 'src/b.txt', 'dest/b.txt'],
     ],
   );
+  for (const h of hookCtxs) {
+    assert.equal('key' in h.input, false);
+    assert.equal('prefix' in h.input, false);
+  }
   for (const h of hookCtxs) {
     assert.equal(h.caller, caller);
     assert.equal(h.request, request);
@@ -1393,11 +1463,16 @@ test('movePrefix calls onFileAccess once per plan before any write; hook denial 
   const { blob: spy2, calls: calls2 } = spyBlob(base2);
   const denyFiles = createFileService({
     blob: spy2,
-    hooks: {
-      onFileAccess(c) {
-        if (c.key === 'src/b.txt') throw new HttpError(403, 'FORBIDDEN', 'blocked');
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.move',
+          before(c) {
+            if (c.input.from === 'src/b.txt') throw new HttpError(403, 'FORBIDDEN', 'blocked');
+          },
+        },
+      ],
+    }),
   });
   await rejectsHttp(
     denyFiles.movePrefix('src/', 'dest/', {}, ctxOf(caller)),
@@ -1613,11 +1688,16 @@ test('deleteKeys permission preflight any key: anon 401 / auth 403 before hooks 
   let hookCalls = 0;
   const files = createFileService({
     blob,
-    hooks: {
-      onFileAccess() {
-        hookCalls++;
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.delete',
+          before() {
+            hookCalls++;
+          },
+        },
+      ],
+    }),
   });
 
   const keys = ['pub/a.txt', 'pub/private/b.txt'];
@@ -1632,7 +1712,7 @@ test('deleteKeys permission preflight any key: anon 401 / auth 403 before hooks 
   assert.ok(await base.head('pub/private/b.txt'));
 });
 
-test('deleteKeys hook preflight runs once per key before deletes and denial aborts batch', async () => {
+test('deleteKeys files.delete before preflight runs once per key before deletes and denial aborts batch', async () => {
   const base = createMemoryBlob();
   await base.put('a.txt', encoder.encode('a'));
   await base.put('b.txt', encoder.encode('b'));
@@ -1646,25 +1726,34 @@ test('deleteKeys hook preflight runs once per key before deletes and denial abor
   };
   const caller = makeCaller('', fullPermissions());
   const request = new Request('https://example.test/files/delete');
-  const seen: FileAccessCtx[] = [];
+  const seen: BeforeCtx<'files.delete'>[] = [];
   const files = createFileService({
     blob,
-    hooks: {
-      onFileAccess(c) {
-        seen.push(c);
-        events.push(`hook:${c.op}:${c.key ?? ''}`);
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.delete',
+          before(c) {
+            seen.push(c);
+            events.push(`hook:delete:${c.input.key}`);
+          },
+        },
+      ],
+    }),
   });
 
   const result = await files.deleteKeys(['a.txt', 'b.txt'], ctxOf(caller, request));
   assert.deepEqual(result.deleted, ['a.txt', 'b.txt']);
   assert.deepEqual(events, ['hook:delete:a.txt', 'hook:delete:b.txt', 'delete:a.txt', 'delete:b.txt']);
-  assert.deepEqual(seen.map((h) => [h.op, h.key, h.prefix]), [
-    ['delete', 'a.txt', undefined],
-    ['delete', 'b.txt', undefined],
-  ]);
+  assert.deepEqual(
+    seen.map((h) => [h.event, h.input.key]),
+    [
+      ['files.delete', 'a.txt'],
+      ['files.delete', 'b.txt'],
+    ],
+  );
   for (const h of seen) {
+    assert.equal('prefix' in h.input, false);
     assert.equal(h.caller, caller);
     assert.equal(h.request, request);
   }
@@ -1674,11 +1763,16 @@ test('deleteKeys hook preflight runs once per key before deletes and denial abor
   const { blob: spy2, calls: calls2 } = spyBlob(base);
   const denyFiles = createFileService({
     blob: spy2,
-    hooks: {
-      onFileAccess(c) {
-        if (c.key === 'b.txt') throw new HttpError(403, 'FORBIDDEN', 'blocked');
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.delete',
+          before(c) {
+            if (c.input.key === 'b.txt') throw new HttpError(403, 'FORBIDDEN', 'blocked');
+          },
+        },
+      ],
+    }),
   });
   await rejectsHttp(
     denyFiles.deleteKeys(['a.txt', 'b.txt'], ctxOf(caller)),
@@ -1766,11 +1860,16 @@ test('deletePrefix preflight permission per key and root/hook denial behavior', 
   let hookCalls = 0;
   const files = createFileService({
     blob,
-    hooks: {
-      onFileAccess() {
-        hookCalls++;
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.delete',
+          before() {
+            hookCalls++;
+          },
+        },
+      ],
+    }),
   });
   const permissions = {
     tables: {},
@@ -1796,11 +1895,18 @@ test('deletePrefix preflight permission per key and root/hook denial behavior', 
   const { blob: spy2, calls: calls2 } = spyBlob(base);
   const denyFiles = createFileService({
     blob: spy2,
-    hooks: {
-      onFileAccess(c) {
-        if (c.key === 'dir/private/b.txt') throw new HttpError(403, 'FORBIDDEN', 'blocked');
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.delete',
+          before(c) {
+            if (c.input.key === 'dir/private/b.txt') {
+              throw new HttpError(403, 'FORBIDDEN', 'blocked');
+            }
+          },
+        },
+      ],
+    }),
   });
   await rejectsHttp(
     denyFiles.deletePrefix('dir/', {}, ctxOf(makeCaller('', fullPermissions()))),
@@ -1835,7 +1941,7 @@ test('deletePrefix validates limit and cursor before blob.list', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('deletePrefix calls onFileAccess per key before any delete', async () => {
+test('deletePrefix calls files.delete before per key before any delete', async () => {
   const base = createMemoryBlob();
   await base.put('dir/a.txt', encoder.encode('a'));
   await base.put('dir/b.txt', encoder.encode('b'));
@@ -1847,11 +1953,16 @@ test('deletePrefix calls onFileAccess per key before any delete', async () => {
       return base.delete(key);
     },
   };
-  const hooks: Hooks = {
-    onFileAccess(c) {
-      events.push(`hook:${c.op}:${c.key ?? ''}`);
-    },
-  };
+  const hooks = createHookRegistry({
+    user: [
+      {
+        event: 'files.delete',
+        before(c) {
+          events.push(`hook:delete:${c.input.key}`);
+        },
+      },
+    ],
+  });
   const files = createFileService({ blob, hooks });
   const ctx = ctxOf(makeCaller('', fullPermissions()));
   const result = await files.deletePrefix('dir/', {}, ctx);

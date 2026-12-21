@@ -2,7 +2,8 @@
 
 import { HttpError } from '../errors.ts';
 import type {
-  Hooks,
+  CallCtx,
+  HookEventInput,
   PermissionsCacheConfig,
   RoleAccess,
   RolePermissions,
@@ -17,6 +18,8 @@ import { ByteLru } from '../core/cache.ts';
 import { parseRolePermissions } from '../core/permissions.ts';
 import { ensureSchema } from '../core/schema/service.ts';
 import type { VersionRegistry } from '../core/versions.ts';
+import { runHookEvent } from '../core/hooks.ts';
+import type { HookRegistry } from '../core/hooks.ts';
 import { hashPassword, verifyPassword } from './password.ts';
 
 const SYSTEM_ROLES_SPEC: TableSpec = {
@@ -63,7 +66,12 @@ function validateSeedAdminUser(seed: { username: string; password: string }): vo
   if (seed === null || typeof seed !== 'object') {
     throw validation('seedAdminUser must be an object');
   }
-  if (typeof seed.username !== 'string' || !USERNAME_RE.test(seed.username)) {
+  if (
+    typeof seed.username !== 'string' ||
+    !USERNAME_RE.test(seed.username) ||
+    seed.username === '.' ||
+    seed.username === '..'
+  ) {
     throw validation('seedAdminUser: invalid username');
   }
   if (typeof seed.password !== 'string' || seed.password.length < 8) {
@@ -80,9 +88,14 @@ export type AuthSystem = {
   login(
     identifier: string,
     password: string,
-    request: Request,
-  ): Promise<{ user: UserRow; role: string } | null>;
-  changePassword(username: string, currentPassword: string, newPassword: string): Promise<void>;
+    ctx: CallCtx,
+  ): Promise<{ user: UserRow; role: string }>;
+  changePassword(
+    username: string,
+    currentPassword: string,
+    newPassword: string,
+    ctx: CallCtx,
+  ): Promise<void>;
 };
 
 export function createAuthSystem(deps: {
@@ -90,7 +103,7 @@ export function createAuthSystem(deps: {
   versions: VersionRegistry;
   adminRole: string;
   seedAdminUser?: { username: string; password: string };
-  hooks?: Hooks;
+  hooks?: HookRegistry;
   permissionsCache?: PermissionsCacheConfig & { now?: () => number };
 }): AuthSystem {
   const { sql, versions, adminRole, seedAdminUser, hooks } = deps;
@@ -173,7 +186,7 @@ export function createAuthSystem(deps: {
   async function accessFor(role: string): Promise<RoleAccess> {
     const key = `p|v1|${versions.get('_cms_roles')}|${role}`;
     const cached = permissionsCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return structuredClone(cached);
 
     let access: RoleAccess;
     const rows = await sql.all<Row>(
@@ -193,7 +206,7 @@ export function createAuthSystem(deps: {
       };
     }
     permissionsCache.set(key, access);
-    return access;
+    return structuredClone(access);
   }
 
   async function permissionsFor(role: string): Promise<RolePermissions> {
@@ -223,57 +236,73 @@ export function createAuthSystem(deps: {
   async function login(
     identifier: string,
     password: string,
-    request: Request,
-  ): Promise<{ user: UserRow; role: string } | null> {
-    const user = await verifyLogin(identifier, password);
-    if (user === null) return null;
-
-    let role = user.role;
-    if (hooks?.onLogin !== undefined) {
-      const result = await hooks.onLogin({ user, request });
-      if (result !== null && result !== undefined && typeof result === 'object') {
-        const override = (result as { role?: unknown }).role;
-        if (override !== undefined) {
-          if (typeof override !== 'string') {
-            throw validation('onLogin: role must be a string');
-          }
-          await ensureRoleExists(override);
-          role = override;
+    ctx: CallCtx,
+  ): Promise<{ user: UserRow; role: string }> {
+    const input: HookEventInput<'auth.login'> = { identifier };
+    const base = {
+      caller: ctx.caller,
+      ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+    };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'auth.login',
+      base,
+      input,
+      async (finalInput) => {
+        const user = await verifyLogin(finalInput.identifier, password);
+        if (user === null) {
+          throw new HttpError(401, 'UNAUTHENTICATED', 'Invalid credentials');
         }
-      }
-    }
-    return { user, role };
+        return { user, role: user.role };
+      },
+    );
   }
 
   async function changePassword(
     username: string,
     currentPassword: string,
     newPassword: string,
+    ctx: CallCtx,
   ): Promise<void> {
-    const rows = await sql.all<Row>(
-      'SELECT password_hash FROM _cms_users WHERE username = ?',
-      [username],
+    const input: HookEventInput<'auth.password'> = { username, newPassword };
+    const base = {
+      caller: ctx.caller,
+      ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+    };
+    await runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'auth.password',
+      base,
+      input,
+      async (finalInput) => {
+        const rows = await sql.all<Row>(
+          'SELECT password_hash FROM _cms_users WHERE username = ?',
+          [finalInput.username],
+        );
+        const row = rows[0];
+        if (row === undefined) throw notFound(`user not found: ${finalInput.username}`);
+
+        if (typeof finalInput.newPassword !== 'string' || finalInput.newPassword.length < 8) {
+          throw validation('new password must be at least 8 characters');
+        }
+
+        const storedHash = typeof row.password_hash === 'string' ? row.password_hash : '';
+        const valid =
+          typeof currentPassword === 'string' &&
+          storedHash.length > 0 &&
+          (await verifyPassword(currentPassword, storedHash));
+        if (!valid) throw forbidden('current password is incorrect');
+
+        const newHash = await hashPassword(finalInput.newPassword);
+        await sql.run('UPDATE _cms_users SET password_hash = ? WHERE username = ?', [
+          newHash,
+          finalInput.username,
+        ]);
+        versions.bump('_cms_users');
+      },
     );
-    const row = rows[0];
-    if (row === undefined) throw notFound(`user not found: ${username}`);
-
-    if (typeof newPassword !== 'string' || newPassword.length < 8) {
-      throw validation('new password must be at least 8 characters');
-    }
-
-    const storedHash = typeof row.password_hash === 'string' ? row.password_hash : '';
-    const valid =
-      typeof currentPassword === 'string' &&
-      storedHash.length > 0 &&
-      (await verifyPassword(currentPassword, storedHash));
-    if (!valid) throw forbidden('current password is incorrect');
-
-    const newHash = await hashPassword(newPassword);
-    await sql.run('UPDATE _cms_users SET password_hash = ? WHERE username = ?', [
-      newHash,
-      username,
-    ]);
-    versions.bump('_cms_users');
   }
 
   return {

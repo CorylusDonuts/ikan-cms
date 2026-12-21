@@ -1,19 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HttpError } from '../src/errors.ts';
-import type { Caller, RolePermissions, Row, SqlDriver } from '../src/types.ts';
+import type { CallCtx, Caller, RolePermissions, Row, SqlDriver } from '../src/types.ts';
 import { ByteLru } from '../src/core/cache.ts';
 import { createVersionRegistry } from '../src/core/versions.ts';
 import type { VersionRegistry } from '../src/core/versions.ts';
 import { createSchemaService } from '../src/core/schema/service.ts';
 import type { SchemaService } from '../src/core/schema/service.ts';
-import { createExecutor } from '../src/core/execute.ts';
-import type { Executor } from '../src/core/execute.ts';
-import { composeHooks } from '../src/core/hooks.ts';
+import { createRowsService } from '../src/core/rows-service.ts';
+import type { RowsService } from '../src/core/rows-service.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
 import { createSystemHooks } from '../src/auth/system-hooks.ts';
 import { createAuthSystem } from '../src/auth/system.ts';
 import type { AuthSystem } from '../src/auth/system.ts';
-import { makeDb, makeTestConfig, fullPermissions } from './helpers/index.ts';
+import { makeDb, makeTestConfig, fullPermissions, makeCaller } from './helpers/index.ts';
 import { createItemRoutes } from '../src/http/routes/items.ts';
 import type { RequestContext, RouteDef } from '../src/http/router.ts';
 
@@ -21,7 +21,7 @@ type Harness = {
   sql: SqlDriver;
   versions: VersionRegistry;
   schema: SchemaService;
-  executor: Executor;
+  rows: RowsService;
   auth: AuthSystem;
   itemRoutes: RouteDef[];
 };
@@ -29,9 +29,11 @@ type Harness = {
 function makeHarness(seed?: { username: string; password: string }): Harness {
   const sql = makeDb();
   const versions = createVersionRegistry();
-  const schema = createSchemaService({ sql, versions });
-  const hooks = composeHooks(createSystemHooks({ sql, adminRole: 'admin' }), undefined);
-  const executor = createExecutor({
+  const hooks = createHookRegistry({
+    system: createSystemHooks({ sql, adminRole: 'admin' }),
+  });
+  const schema = createSchemaService({ sql, versions, hooks });
+  const rows = createRowsService({
     sql,
     schema,
     versions,
@@ -39,28 +41,44 @@ function makeHarness(seed?: { username: string; password: string }): Harness {
     hooks,
   });
   const cfg = makeTestConfig({ sql, defaultLimit: 50, maxLimit: 200 });
-  const auth = createAuthSystem({ sql, versions, adminRole: 'admin', seedAdminUser: seed });
-  const itemRoutes = createItemRoutes({ executor, schema, cfg });
-  return { sql, versions, schema, executor, auth, itemRoutes };
+  const auth = createAuthSystem({
+    sql,
+    versions,
+    adminRole: 'admin',
+    seedAdminUser: seed,
+    hooks,
+  });
+  const itemRoutes = createItemRoutes({ rows, schema, cfg });
+  return { sql, versions, schema, rows, auth, itemRoutes };
+}
+
+function adminCtx(): CallCtx {
+  return { caller: makeCaller('admin', fullPermissions()) };
 }
 
 async function createUserTables(h: Harness): Promise<void> {
-  await h.schema.createTable({
-    name: 'posts',
-    columns: [
-      { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
-      { name: 'title', type: 'TEXT' },
-      { name: 'views', type: 'INTEGER' },
-      { name: 'published', type: 'INTEGER' },
-    ],
-  });
-  await h.schema.createTable({
-    name: 'settings',
-    columns: [
-      { name: 'name', type: 'TEXT', primaryKey: true },
-      { name: 'value', type: 'TEXT' },
-    ],
-  });
+  await h.schema.createTable(
+    {
+      name: 'posts',
+      columns: [
+        { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
+        { name: 'title', type: 'TEXT' },
+        { name: 'views', type: 'INTEGER' },
+        { name: 'published', type: 'INTEGER' },
+      ],
+    },
+    adminCtx(),
+  );
+  await h.schema.createTable(
+    {
+      name: 'settings',
+      columns: [
+        { name: 'name', type: 'TEXT', primaryKey: true },
+        { name: 'value', type: 'TEXT' },
+      ],
+    },
+    adminCtx(),
+  );
   await h.sql.exec(
     'CREATE TABLE memberships (user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, role TEXT, PRIMARY KEY (user_id, group_id))',
   );
@@ -147,10 +165,10 @@ async function expectHttpError(
 
 async function seedPosts(h: Harness): Promise<void> {
   const caller = systemCaller();
-  await h.executor.insert('posts', { title: 'alpha', views: 5, published: 1 }, { caller });
-  await h.executor.insert('posts', { title: 'beta', views: 20, published: 1 }, { caller });
-  await h.executor.insert('posts', { title: 'gamma', views: 15, published: 0 }, { caller });
-  await h.executor.insert('posts', { title: 'delta', views: 30, published: 1 }, { caller });
+  await h.rows.insert('posts', { title: 'alpha', views: 5, published: 1 }, { caller });
+  await h.rows.insert('posts', { title: 'beta', views: 20, published: 1 }, { caller });
+  await h.rows.insert('posts', { title: 'gamma', views: 15, published: 0 }, { caller });
+  await h.rows.insert('posts', { title: 'delta', views: 30, published: 1 }, { caller });
 }
 
 // ---- list ----
@@ -338,9 +356,9 @@ test('GET /items/:table/:pk gets integer pk, text pk, and maps ~ to empty string
   await createUserTables(h);
   const caller = systemCaller();
 
-  const post = await h.executor.insert('posts', { title: 'one', views: 1, published: 1 }, { caller });
-  await h.executor.insert('settings', { name: 'theme', value: 'dark' }, { caller });
-  await h.executor.insert('settings', { name: '', value: 'empty' }, { caller });
+  const post = await h.rows.insert('posts', { title: 'one', views: 1, published: 1 }, { caller });
+  await h.rows.insert('settings', { name: 'theme', value: 'dark' }, { caller });
+  await h.rows.insert('settings', { name: '', value: 'empty' }, { caller });
 
   const postRes = await invoke(
     h.itemRoutes,
@@ -449,7 +467,7 @@ test('GET /items/:table/:pk missing -> 404, composite pk -> 400, bad pk -> 400',
 test('PATCH /items/:table/:pk updates a row', async () => {
   const h = makeHarness();
   await createUserTables(h);
-  const seeded = await h.executor.insert(
+  const seeded = await h.rows.insert(
     'posts',
     { title: 'before', views: 1, published: 1 },
     { caller: systemCaller() },
@@ -487,7 +505,7 @@ test('PATCH /items/:table/:pk updates a row', async () => {
 test('PATCH rejects pk in body, missing pk -> 404, unknown column / bad JSON -> 400', async () => {
   const h = makeHarness();
   await createUserTables(h);
-  const seeded = await h.executor.insert(
+  const seeded = await h.rows.insert(
     'posts',
     { title: 'keep', views: 1, published: 1 },
     { caller: systemCaller() },
@@ -597,12 +615,12 @@ test('PATCH rejects pk in body, missing pk -> 404, unknown column / bad JSON -> 
 test('DELETE /items/:table/:pk -> 204 empty body; missing -> 404; text pk ~ works', async () => {
   const h = makeHarness();
   await createUserTables(h);
-  const seeded = await h.executor.insert(
+  const seeded = await h.rows.insert(
     'posts',
     { title: 'gone', views: 1, published: 1 },
     { caller: systemCaller() },
   );
-  await h.executor.insert('settings', { name: '', value: 'empty' }, { caller: systemCaller() });
+  await h.rows.insert('settings', { name: '', value: 'empty' }, { caller: systemCaller() });
   const caller = userCaller({ tables: { posts: ['delete'], settings: ['delete'] }, folders: {} });
 
   const res = await invoke(
@@ -682,7 +700,7 @@ test('DELETE /items/:table/:pk -> 204 empty body; missing -> 404; text pk ~ work
 test('anonymous caller without read -> 401 UNAUTHENTICATED on all item routes', async () => {
   const h = makeHarness();
   await createUserTables(h);
-  const seeded = await h.executor.insert(
+  const seeded = await h.rows.insert(
     'posts',
     { title: 'secret', views: 1, published: 1 },
     { caller: systemCaller() },
@@ -766,7 +784,7 @@ test('anonymous caller without read -> 401 UNAUTHENTICATED on all item routes', 
 test('authenticated caller missing permission -> 403 FORBIDDEN', async () => {
   const h = makeHarness();
   await createUserTables(h);
-  const seeded = await h.executor.insert(
+  const seeded = await h.rows.insert(
     'posts',
     { title: 'secret', views: 1, published: 1 },
     { caller: systemCaller() },

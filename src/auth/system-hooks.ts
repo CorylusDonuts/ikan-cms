@@ -1,12 +1,11 @@
-// Built-in hooks protecting the system tables under /items. See PLAN.md §4.7.
+// Built-in hooks protecting the system tables under /items. See HOOKS_PLAN.md §3.7.
 
 import { HttpError } from '../errors.ts';
 import type {
   Action,
-  AfterReadCtx,
-  AfterWriteCtx,
-  BeforeQueryCtx,
-  Hooks,
+  AfterCtx,
+  BeforeCtx,
+  Hook,
   Row,
   SqlDriver,
 } from '../types.ts';
@@ -130,9 +129,8 @@ function canonicalizePanelAccessColumn(values: Record<string, unknown>): number 
 export function createSystemHooks(deps: {
   sql: SqlDriver;
   adminRole: string;
-  hooks?: Hooks;
-}): Hooks {
-  const { sql, adminRole, hooks } = deps;
+}): Hook[] {
+  const { sql, adminRole } = deps;
 
   async function roleExists(name: string): Promise<boolean> {
     const rows = await sql.all<Row>('SELECT 1 AS ok FROM _cms_roles WHERE name = ? LIMIT 1', [
@@ -147,240 +145,256 @@ export function createSystemHooks(deps: {
     }
   }
 
-  async function beforeUsers(ctx: BeforeQueryCtx): Promise<void> {
-    if (ctx.action === 'select') {
-      const query = ctx.query;
-      if (query === null || query === undefined) return;
+  function isTable(table: string, expected: string): boolean {
+    return table.toLowerCase() === expected;
+  }
 
-      if (Array.isArray(query.select)) {
-        for (const column of query.select) {
-          if (typeof column === 'string' && column.toLowerCase() === 'password_hash') {
-            throw validation('password_hash is not selectable');
-          }
+  async function beforeUsersSelect(ctx: BeforeCtx<'rows.select'>): Promise<void> {
+    const query = ctx.input.query;
+    if (Array.isArray(query.select)) {
+      for (const column of query.select) {
+        if (typeof column === 'string' && column.toLowerCase() === 'password_hash') {
+          throw validation('password_hash is not selectable');
         }
       }
-      if (Array.isArray(query.sort)) {
-        for (const item of query.sort) {
-          if (
-            item !== null &&
-            typeof item === 'object' &&
-            typeof item.column === 'string' &&
-            item.column.toLowerCase() === 'password_hash'
-          ) {
-            throw validation('password_hash is not sortable');
-          }
+    }
+    if (Array.isArray(query.sort)) {
+      for (const item of query.sort) {
+        if (
+          item !== null &&
+          typeof item === 'object' &&
+          typeof item.column === 'string' &&
+          item.column.toLowerCase() === 'password_hash'
+        ) {
+          throw validation('password_hash is not sortable');
         }
       }
-      if (query.filter !== null && query.filter !== undefined) {
-        for (const column of collectColumns(query.filter)) {
-          if (column.toLowerCase() === 'password_hash') {
-            throw validation('password_hash is not filterable');
-          }
+    }
+    if (query.filter !== null && query.filter !== undefined) {
+      for (const column of collectColumns(query.filter)) {
+        if (column.toLowerCase() === 'password_hash') {
+          throw validation('password_hash is not filterable');
         }
       }
+    }
+    if (query.select === null) {
+      query.select = [...PUBLIC_COLUMNS];
+    }
+  }
 
-      if (query.select === null) {
-        query.select = [...PUBLIC_COLUMNS];
-      }
+  async function beforeUsersWrite(
+    action: 'insert' | 'update',
+    rawValues: Record<string, unknown> | null | undefined,
+  ): Promise<void> {
+    if (rawValues === null || rawValues === undefined) {
+      if (action === 'insert') throw validation('values are required');
       return;
     }
+    if (!isRecord(rawValues)) throw validation('values must be an object');
+    const values = rawValues;
 
-    if (ctx.action === 'insert' || ctx.action === 'update') {
-      const values = ctx.values;
-      if (values === null || values === undefined) {
-        if (ctx.action === 'insert') throw validation('values are required');
-        return;
+    // Never accept a pre-hashed password column from clients.
+    for (const key of Object.keys(values)) {
+      if (key.toLowerCase() === 'password_hash') {
+        throw validation('password_hash is not writable');
       }
-      if (!isRecord(values)) throw validation('values must be an object');
+    }
 
-      // Never accept a pre-hashed password column from clients.
-      for (const key of Object.keys(values)) {
-        if (key.toLowerCase() === 'password_hash') {
-          throw validation('password_hash is not writable');
-        }
+    // Virtual `password` column: validate, then hash into password_hash.
+    const passwordKeys = Object.keys(values).filter(
+      (key) => key.toLowerCase() === 'password',
+    );
+    let passwordToHash: string | undefined;
+    for (const key of passwordKeys) {
+      const raw = values[key];
+      if (typeof raw !== 'string' || raw.length < 8) {
+        throw validation('password must be a string of at least 8 characters');
       }
+      if (passwordToHash === undefined) {
+        passwordToHash = raw;
+      } else if (passwordToHash !== raw) {
+        throw validation('duplicate password columns');
+      }
+    }
 
-      // Virtual `password` column: validate, then hash into password_hash.
-      const passwordKeys = Object.keys(values).filter(
-        (key) => key.toLowerCase() === 'password',
-      );
-      let passwordToHash: string | undefined;
-      for (const key of passwordKeys) {
-        const raw = values[key];
-        if (typeof raw !== 'string' || raw.length < 8) {
-          throw validation('password must be a string of at least 8 characters');
-        }
-        if (passwordToHash === undefined) {
-          passwordToHash = raw;
-        } else if (passwordToHash !== raw) {
-          throw validation('duplicate password columns');
-        }
+    // Username: required on insert, validated whenever present.
+    const usernameKey = findKey(values, 'username');
+    let username: string | undefined;
+    if (usernameKey !== undefined) {
+      const raw = values[usernameKey];
+      if (typeof raw !== 'string' || !USERNAME_RE.test(raw) || isDotSegment(raw)) {
+        throw validation('invalid username');
       }
+      username = raw;
+    }
+    if (action === 'insert' && username === undefined) {
+      throw validation('username is required');
+    }
 
-      // Username: required on insert, validated whenever present.
-      const usernameKey = findKey(values, 'username');
-      let username: string | undefined;
-      if (usernameKey !== undefined) {
-        const raw = values[usernameKey];
-        if (typeof raw !== 'string' || !USERNAME_RE.test(raw) || isDotSegment(raw)) {
-          throw validation('invalid username');
-        }
-        username = raw;
-      }
-      if (ctx.action === 'insert' && username === undefined) {
-        throw validation('username is required');
-      }
-
-      // Email: null or a valid address; empty string is normalized to null.
-      const emailKey = findKey(values, 'email');
-      let email: string | null | undefined;
-      if (emailKey !== undefined) {
-        const raw = values[emailKey];
-        if (raw === undefined) {
-          email = undefined;
-        } else if (raw === null) {
+    // Email: null or a valid address; empty string is normalized to null.
+    const emailKey = findKey(values, 'email');
+    let email: string | null | undefined;
+    if (emailKey !== undefined) {
+      const raw = values[emailKey];
+      if (raw === undefined) {
+        email = undefined;
+      } else if (raw === null) {
+        email = null;
+      } else if (typeof raw === 'string') {
+        if (raw === '') {
+          values[emailKey] = null;
           email = null;
-        } else if (typeof raw === 'string') {
-          if (raw === '') {
-            values[emailKey] = null;
-            email = null;
-          } else if (EMAIL_RE.test(raw)) {
-            email = raw;
-          } else {
-            throw validation('invalid email');
-          }
+        } else if (EMAIL_RE.test(raw)) {
+          email = raw;
         } else {
           throw validation('invalid email');
         }
+      } else {
+        throw validation('invalid email');
       }
+    }
 
-      // Role: if present must be an existing role; inserts default to public.
-      const roleKey = findKey(values, 'role');
-      let role: string | undefined;
-      if (roleKey !== undefined) {
-        const raw = values[roleKey];
-        if (typeof raw !== 'string') throw validation('role must be a string');
-        await requireRole(raw);
-        role = raw;
-      } else if (ctx.action === 'insert') {
-        role = '';
-        if (await roleExists('')) {
-          setValueCanonical(values, 'role', '');
-        }
+    // Role: if present must be an existing role; inserts default to public.
+    const roleKey = findKey(values, 'role');
+    let role: string | undefined;
+    if (roleKey !== undefined) {
+      const raw = values[roleKey];
+      if (typeof raw !== 'string') throw validation('role must be a string');
+      await requireRole(raw);
+      role = raw;
+    } else if (action === 'insert') {
+      role = '';
+      if (await roleExists('')) {
+        setValueCanonical(values, 'role', '');
       }
+    }
 
-      if (passwordToHash !== undefined) {
-        const hash = await hashPassword(passwordToHash);
-        for (const key of passwordKeys) delete values[key];
-        values.password_hash = hash;
-      }
-
-      if (ctx.action === 'insert' && hooks?.onCreateUser !== undefined) {
-        const userForHook = {
-          username: username!,
-          email: email === undefined ? null : email,
-          role: role ?? '',
-        };
-        const result = await hooks.onCreateUser({ user: userForHook, request: ctx.request });
-        if (result !== null && result !== undefined && typeof result === 'object') {
-          const override = (result as { role?: unknown }).role;
-          if (override !== undefined) {
-            if (typeof override !== 'string') {
-              throw validation('onCreateUser: role must be a string');
-            }
-            await requireRole(override);
-            role = override;
-            setValueCanonical(values, 'role', role);
-          }
-        }
-      }
-      return;
+    if (passwordToHash !== undefined) {
+      const hash = await hashPassword(passwordToHash);
+      for (const key of passwordKeys) delete values[key];
+      values.password_hash = hash;
     }
   }
 
-  async function beforeRoles(ctx: BeforeQueryCtx): Promise<void> {
-    if (ctx.action === 'insert') {
-      const values = ctx.values;
-      if (values === null || values === undefined || !isRecord(values)) {
-        throw validation('values are required');
-      }
-      const nameKey = findKey(values, 'name');
-      const rawName = nameKey === undefined ? undefined : values[nameKey];
-      const roleName = validateRoleName(rawName);
-      canonicalizePermissionColumn(values, 'table_permissions');
-      canonicalizePermissionColumn(values, 'folder_permissions');
-      const panel = canonicalizePanelAccessColumn(values);
-      if (roleName === '' && panel === 1) {
-        throw validation('public role cannot have panel access');
-      }
-      return;
-    }
-
-    if (ctx.action === 'update') {
-      const values = ctx.values;
-      if (values === null || values === undefined) return;
-      if (!isRecord(values)) throw validation('values must be an object');
-      if (typeof ctx.pk === 'string' && isDotSegment(ctx.pk)) {
-        throw validation('invalid role name');
-      }
-      const nameKey = findKey(values, 'name');
-      let targetName = ctx.pk;
-      if (nameKey !== undefined) {
-        targetName = validateRoleName(values[nameKey]);
-      }
-      canonicalizePermissionColumn(values, 'table_permissions');
-      canonicalizePermissionColumn(values, 'folder_permissions');
-      const panel = canonicalizePanelAccessColumn(values);
-      if ((ctx.pk === '' || targetName === '') && panel === 1) {
-        throw validation('public role cannot have panel access');
-      }
-      return;
-    }
-
-    if (ctx.action === 'delete') {
-      const pk = ctx.pk;
-      if (typeof pk === 'string' && isDotSegment(pk)) {
-        throw validation('invalid role name');
-      }
-      if (pk === '' || pk === adminRole) {
-        throw conflict('cannot delete a built-in role');
-      }
-      const rows = await sql.all<Row>(
-        'SELECT 1 AS ok FROM _cms_users WHERE role = ? LIMIT 1',
-        [pk],
-      );
-      if (rows.length > 0) {
-        throw conflict('role is in use by users');
-      }
-    }
-  }
-
-  async function beforeQuery(ctx: BeforeQueryCtx): Promise<void> {
-    const table = ctx.table.toLowerCase();
-    if (table === '_cms_users') {
-      await beforeUsers(ctx);
-    } else if (table === '_cms_roles') {
-      await beforeRoles(ctx);
-    }
-  }
-
-  async function afterRead(ctx: AfterReadCtx): Promise<void> {
-    if (ctx.table.toLowerCase() !== '_cms_users') return;
-    for (const row of ctx.rows) {
+  function afterUsersRead(ctx: AfterCtx<'rows.select'>): void {
+    for (const row of ctx.result) {
       if (!isRecord(row)) continue;
       delete row.password_hash;
     }
-    return;
   }
 
-  async function afterWrite(ctx: AfterWriteCtx): Promise<Row | null | void> {
-    if (ctx.table.toLowerCase() !== '_cms_users') return ctx.result;
-    if (ctx.result === null) return null;
-    if (isRecord(ctx.result)) {
-      delete ctx.result.password_hash;
+  function afterUsersWrite(ctx: AfterCtx<'rows.insert'> | AfterCtx<'rows.update'>): void {
+    const row = ctx.result;
+    if (row === null) return;
+    if (isRecord(row)) {
+      delete row.password_hash;
     }
-    return ctx.result;
   }
 
-  return { beforeQuery, afterRead, afterWrite };
+  async function beforeRolesInsert(ctx: BeforeCtx<'rows.insert'>): Promise<void> {
+    const values = ctx.input.values;
+    if (values === null || values === undefined || !isRecord(values)) {
+      throw validation('values are required');
+    }
+    const nameKey = findKey(values, 'name');
+    const rawName = nameKey === undefined ? undefined : values[nameKey];
+    const roleName = validateRoleName(rawName);
+    canonicalizePermissionColumn(values, 'table_permissions');
+    canonicalizePermissionColumn(values, 'folder_permissions');
+    const panel = canonicalizePanelAccessColumn(values);
+    if (roleName === '' && panel === 1) {
+      throw validation('public role cannot have panel access');
+    }
+  }
+
+  async function beforeRolesUpdate(ctx: BeforeCtx<'rows.update'>): Promise<void> {
+    const values = ctx.input.values;
+    if (values === null || values === undefined) return;
+    if (!isRecord(values)) throw validation('values must be an object');
+    if (typeof ctx.input.pk === 'string' && isDotSegment(ctx.input.pk)) {
+      throw validation('invalid role name');
+    }
+    const nameKey = findKey(values, 'name');
+    let targetName = ctx.input.pk;
+    if (nameKey !== undefined) {
+      targetName = validateRoleName(values[nameKey]);
+    }
+    canonicalizePermissionColumn(values, 'table_permissions');
+    canonicalizePermissionColumn(values, 'folder_permissions');
+    const panel = canonicalizePanelAccessColumn(values);
+    if ((ctx.input.pk === '' || targetName === '') && panel === 1) {
+      throw validation('public role cannot have panel access');
+    }
+  }
+
+  async function beforeRolesDelete(ctx: BeforeCtx<'rows.delete'>): Promise<void> {
+    const pk = ctx.input.pk;
+    if (typeof pk === 'string' && isDotSegment(pk)) {
+      throw validation('invalid role name');
+    }
+    if (pk === '' || pk === adminRole) {
+      throw conflict('cannot delete a built-in role');
+    }
+    const rows = await sql.all<Row>(
+      'SELECT 1 AS ok FROM _cms_users WHERE role = ? LIMIT 1',
+      [pk],
+    );
+    if (rows.length > 0) {
+      throw conflict('role is in use by users');
+    }
+  }
+
+  async function afterLogin(ctx: AfterCtx<'auth.login'>): Promise<void> {
+    const result = ctx.result as { role?: unknown } | null | undefined;
+    const role = result !== null && typeof result === 'object' ? result.role : undefined;
+    if (typeof role !== 'string') {
+      throw validation('auth.login: role must be a string');
+    }
+    await requireRole(role);
+  }
+
+  const isUsers = (ctx: { input: { table: string } }): boolean =>
+    isTable(ctx.input.table, '_cms_users');
+  const isRoles = (ctx: { input: { table: string } }): boolean =>
+    isTable(ctx.input.table, '_cms_roles');
+
+  return [
+    {
+      event: 'rows.select',
+      match: isUsers,
+      before: beforeUsersSelect,
+      after: afterUsersRead,
+    },
+    {
+      event: 'rows.insert',
+      match: isUsers,
+      before: (ctx) => beforeUsersWrite('insert', ctx.input.values),
+      after: afterUsersWrite,
+    },
+    {
+      event: 'rows.update',
+      match: isUsers,
+      before: (ctx) => beforeUsersWrite('update', ctx.input.values),
+      after: afterUsersWrite,
+    },
+    {
+      event: 'rows.insert',
+      match: isRoles,
+      before: beforeRolesInsert,
+    },
+    {
+      event: 'rows.update',
+      match: isRoles,
+      before: beforeRolesUpdate,
+    },
+    {
+      event: 'rows.delete',
+      match: isRoles,
+      before: beforeRolesDelete,
+    },
+    {
+      event: 'auth.login',
+      after: afterLogin,
+    },
+  ];
 }

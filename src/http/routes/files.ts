@@ -54,7 +54,6 @@ async function cancelStream(body: ReadableStream<Uint8Array>): Promise<void> {
 function notModified(etag: string | undefined): Response {
   const headers = new Headers();
   if (etag !== undefined) headers.set('ETag', `"${etag}"`);
-  headers.set('Cache-Control', 'no-store');
   return new Response(null, { status: 304, headers });
 }
 
@@ -67,7 +66,6 @@ function objectHeaders(
   headers.set('Content-Length', String(length));
   if (object.etag !== undefined) headers.set('ETag', `"${object.etag}"`);
   headers.set('Accept-Ranges', 'bytes');
-  headers.set('Cache-Control', 'no-store');
   return headers;
 }
 

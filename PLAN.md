@@ -18,8 +18,13 @@ package (`"@ikan/cms": "file:../ikan-cms"`). Nothing in `src/` may import from t
 - Filter query language: tokenizer → recursive-descent parser → AST → parameterized SQL.
 - In-memory byte-budgeted LRU for query results and introspected schema, version-based invalidation.
 - Schemaless tables: introspection-driven, lazy per-table schema cache, DDL endpoints.
-- Startup gate: system migration via introspection (`ensureSchema`), then user `onStartup` hooks.
-- Hooks: `authenticate`, `onLogin`, `onCreateUser`, `beforeQuery`, `afterRead`, `afterWrite`, `onFileAccess`, `onStartup`.
+- Startup gate: system migration via introspection (`ensureSchema`), then the
+  `lifecycle.startup` hook event.
+- Hooks: event-based `Hook[]` — events for `auth.*`, `rows.*`, `files.*`, `schema.*`, and
+  `lifecycle.startup`; exact/domain-wildcard/`*` patterns; `match` + `before`/`after`/`error`
+  phases; hooks receive `ctx.caller`/`ctx.request` and live service handles (`ctx.rows`,
+  `ctx.files`, `ctx.schema`) called with explicit `CallCtx` (`{ caller, request?, skipHooks? }`).
+  Authoritative design: `HOOKS_PLAN.md`.
 - RBAC: roles (`_cms_roles`) + users (`_cms_users`), one unified action set `read | write | delete`
   for both tables and folders, wildcard `*` (which includes system tables, and `*` with all actions is "admin").
 - **No admin-only code paths**: every endpoint is permission-checked. System tables are managed through
@@ -32,7 +37,7 @@ package (`"@ikan/cms": "file:../ikan-cms"`). Nothing in `src/` may import from t
 
 ### Out of scope
 - Joins / subqueries / `expand`.
-- Row-level permission filters stored in roles (use `beforeQuery` hooks to inject AST filters).
+- Row-level permission filters stored in roles (use `rows.select` `before` hooks to inject AST filters).
 - `_cms_meta` or any migration bookkeeping table (schema itself is the version).
 - KV namespaces, Cache API tier, durable objects.
 - Non-SQLite SQL dialects (compiler targets SQLite, `Dialect` only abstracts quoting/placeholders).
@@ -98,15 +103,15 @@ package (`"@ikan/cms": "file:../ikan-cms"`). Nothing in `src/` may import from t
       query/parser.ts              Wave 1A
       query/validate.ts            Wave 1A     validateFilter, validateSelectQuery, collectColumns
       query/compile.ts             Wave 1A
-      hooks.ts                     Wave 2A     defaultHooks, composeHooks, run* helpers
-      execute.ts                   Wave 2A     createExecutor (single choke point)
-      startup.ts                   Wave 2A     createStartupGate
+      hooks.ts                     Wave 2A     createHookRegistry, runHookEvent (event hook dispatcher)
+      rows-service.ts              Wave 2A     createRowsService (single row choke point; renamed from Executor)
+      startup.ts                   Wave 2A     createStartupGate (system migration + lifecycle.startup)
     auth/
       password.ts                  Wave 2B     PBKDF2 hash/verify
       session.ts                   Wave 2B     HMAC token + cookie helpers
       system.ts                    Wave 2B     createAuthSystem (system schema, seeding, login, password)
       caller.ts                    Wave 2B     anonymousCaller, adminCaller, roleCaller, resolveCaller
-      system-hooks.ts              Wave 2B     createSystemHooks (built-in hooks for _cms_users/_cms_roles) + HIDDEN_COLUMNS
+      system-hooks.ts              Wave 2B     createSystemHooks (built-in Hook[] for _cms_users/_cms_roles/auth.login) + HIDDEN_COLUMNS
     files/
       paths.ts                     Wave 1C     normalizeKey, normalizePrefix
       service.ts                   Wave 2C     createFileService
@@ -129,9 +134,10 @@ package (`"@ikan/cms": "file:../ikan-cms"`). Nothing in `src/` may import from t
     cache.test.ts / ddl.test.ts / schema.test.ts        1B
     permissions.test.ts / paths.test.ts                 1C
     drivers-cf.test.ts             1D
-    execute.test.ts / startup.test.ts                   2A
+    execute.test.ts / startup.test.ts                   2A (row service tests; file name retained)
     auth.test.ts / system-hooks.test.ts                 2B
     files.test.ts                  2C
+    e2e.test.ts / security.test.ts                      hooks integration + adversarial checks
     router.test.ts / assets.test.ts                     3A
     http-response.test.ts / http-query.test.ts          3B
     routes-items.test.ts / routes-schema.test.ts        4A
@@ -298,53 +304,102 @@ export type FileEntry = {
 };
 
 // ---- Hooks
-export type CallCtx = { caller: Caller; request?: Request };
+export type CallCtx = {
+  caller: Caller;        // required; services/RBAC always need an explicit actor
+  request?: Request;
+  skipHooks?: boolean;   // default false; skips all hook dispatch for this nested call
+};
 
-export type BeforeQueryCtx = {
-  action: 'select' | 'insert' | 'update' | 'delete';
-  table: string;
-  query: SelectQuery | null;                 // mutable (select only)
-  values: Record<string, unknown> | null;    // mutable (insert/update)
-  pk: unknown;                               // update/delete
-  caller: Caller;
-  request?: Request;
+export type HookEvent =
+  | 'auth.authenticate' | 'auth.login' | 'auth.logout' | 'auth.password'
+  | 'rows.select' | 'rows.insert' | 'rows.update' | 'rows.delete'
+  | 'files.read' | 'files.list' | 'files.write' | 'files.delete' | 'files.move'
+  | 'schema.createTable' | 'schema.dropTable' | 'schema.addColumn'
+  | 'schema.dropColumn' | 'schema.createIndex' | 'schema.dropIndex'
+  | 'lifecycle.startup';
+
+export type HookDomain = 'auth' | 'rows' | 'files' | 'schema' | 'lifecycle';
+export type HookEventPattern = HookEvent | `${HookDomain}.*` | '*';
+
+export type HookEventInputMap = {
+  'auth.authenticate': { caller?: Caller | null };
+  'auth.login': { identifier: string };
+  'auth.logout': Record<string, never>;
+  'auth.password': { username: string; newPassword: string };
+  'rows.select': { table: string; query: SelectQuery };
+  'rows.insert': { table: string; values: Row };
+  'rows.update': { table: string; pk: unknown; values: Row };
+  'rows.delete': { table: string; pk: unknown };
+  'files.read': { key: string; kind: 'head' | 'get'; range?: { offset: number; length: number } };
+  'files.list': { prefix: string; cursor?: string; limit?: number; includeHidden?: boolean };
+  'files.write': { key: string; meta: { contentType?: string; custom?: Record<string, string> } };
+  'files.delete': { key: string };
+  'files.move': { from: string; to: string; overwrite?: boolean };
+  'schema.createTable': { spec: TableSpec };
+  'schema.dropTable': { table: string };
+  'schema.addColumn': { table: string; column: ColumnSpec };
+  'schema.dropColumn': { table: string; column: string };
+  'schema.createIndex': { table: string; index: IndexSpec };
+  'schema.dropIndex': { table: string; index: string };
+  'lifecycle.startup': StartupCtx;
 };
-export type AfterReadCtx = {
-  action: 'select';
-  table: string;
-  rows: Row[];                               // mutable
-  caller: Caller;
-  request?: Request;
+
+export type HookEventResultMap = {
+  'auth.authenticate': Caller | null;
+  'auth.login': { user: UserRow; role: string };
+  'auth.logout': void;
+  'auth.password': void;
+  'rows.select': Row[];
+  'rows.insert': Row;
+  'rows.update': Row | null;
+  'rows.delete': boolean;
+  'files.read': BlobMeta | BlobObject | null;
+  'files.list': { entries: FileEntry[]; cursor: string | null };
+  'files.write': BlobMeta;
+  'files.delete': boolean;
+  'files.move': BlobMeta;
+  'schema.createTable': TableSchema;
+  'schema.dropTable': void;
+  'schema.addColumn': TableSchema;
+  'schema.dropColumn': TableSchema;
+  'schema.createIndex': TableSchema;
+  'schema.dropIndex': TableSchema;
+  'lifecycle.startup': void;
 };
-export type AfterWriteCtx = {
-  action: 'insert' | 'update' | 'delete';
-  table: string;
-  result: Row | null;                        // mutable; null for delete
-  caller: Caller;
-  request?: Request;
+
+// Meta availability per event: auth.authenticate => { request }; auth.login =>
+// { request?; caller? }; auth.logout => { caller; request? }; auth.password =>
+// { caller?; request? }; rows.*/files.*/schema.* => { caller; request? };
+// lifecycle.startup => {}.
+export type MatchCtx<E extends HookEvent> = Readonly<
+  { event: E; input: Readonly<HookEventInputMap[E]> } & HookEventMetaMap[E]
+>;
+export type BeforeCtx<E extends HookEvent> = {
+  event: E;
+  input: HookEventInputMap[E];   // fully mutable, including identity/retarget fields
+  rows: RowsService;
+  files: FileService;
+  schema: SchemaService;
+} & HookEventMetaMap[E];
+export type AfterCtx<E extends HookEvent> = BeforeCtx<E> & { result: HookEventResultMap[E] };
+export type ErrorCtx<E extends HookEvent> = BeforeCtx<E> & {
+  error: unknown;
+  phase: 'before' | 'operation' | 'after';
+  result?: HookEventResultMap[E]; // present when phase === 'after'
 };
-export type FileAccessCtx = {
-  op: 'read' | 'write' | 'delete' | 'list';
-  key?: string;                              // object ops
-  prefix?: string;                           // list op (normalized dir prefix, '' or ends with '/')
-  caller: Caller;
-  request?: Request;
+
+type HookFor<P extends HookEventPattern> = {
+  event: P;
+  match?: (ctx: MatchCtx<EventsOfPattern<P>>) => boolean; // sync, evaluated once, no handles
+  before?: (ctx: BeforeCtx<EventsOfPattern<P>>) => Promise<void> | void;
+  after?: (ctx: AfterCtx<EventsOfPattern<P>>) => Promise<void> | void;
+  error?: (ctx: ErrorCtx<EventsOfPattern<P>>) => Promise<void> | void;
 };
-export type LoginHookCtx = { user: UserRow; request: Request };
-export type CreateUserHookCtx = {
-  user: { username: string; email: string | null; role: string };
-  request?: Request;
-};
-export type Hooks = {
-  authenticate?: (req: Request) => Promise<Caller | null>;
-  onLogin?: (ctx: LoginHookCtx) => Promise<{ role?: string } | void> | { role?: string } | void;
-  onCreateUser?: (ctx: CreateUserHookCtx) => Promise<{ role?: string } | void> | { role?: string } | void;
-  beforeQuery?: (ctx: BeforeQueryCtx) => Promise<void> | void;      // mutate ctx or throw HttpError
-  afterRead?: (ctx: AfterReadCtx) => Promise<Row[] | void> | Row[] | void;
-  afterWrite?: (ctx: AfterWriteCtx) => Promise<Row | null | void> | Row | null | void;
-  onFileAccess?: (ctx: FileAccessCtx) => Promise<void> | void;      // observe/deny (throw HttpError)
-};
-// All hooks signal denial by throwing HttpError. No hook returns a Response.
+export type Hook =
+  | { [E in HookEvent]: HookFor<E> }[HookEvent]
+  | { [D in HookDomain]: HookFor<`${D}.*`> }[HookDomain]
+  | HookFor<'*'>;
+// Hook contexts expose live service handles; no wrapper/facade or partial-override type.
 
 export type StartupCtx = {
   sql: SqlDriver;
@@ -352,7 +407,6 @@ export type StartupCtx = {
   config: CmsConfig;
   ensureSchema: (specs: TableSpec[]) => Promise<void>;
 };
-export type StartupHook = (ctx: StartupCtx) => Promise<void> | void;
 
 // ---- Assets / config
 export type AssetManifest = Record<string, { body: string | Uint8Array; contentType: string }>;
@@ -371,8 +425,7 @@ export type CmsConfig = {
   cache?: CacheConfig;                   // defaults: enabled=true, maxBytes=8MiB, ttlMs=15000
   schemaCache?: SchemaCacheConfig;       // defaults: maxBytes=2MiB, ttlMs=60000
   permissionsCache?: PermissionsCacheConfig;  // defaults: maxBytes=256KiB, ttlMs=60000
-  hooks?: Hooks;
-  onStartup?: StartupHook[];
+  hooks?: Hook[];
   assets?: AssetManifest;
   seedAdminUser?: { username: string; password: string };
 };
@@ -384,11 +437,18 @@ export type RowQueryInput = {
   sort?: SortSpec[];
   limit?: number;
   offset?: number;
+  aggregates?: Array<'count'>;
 };
 export type CmsClient = {
   caller: Caller;
   query(table: string, query: SelectQuery): Promise<Row[]>;
-  list(table: string, opts?: RowQueryInput): Promise<{ data: Row[]; meta: { limit: number; offset: number } }>;
+  list(
+    table: string,
+    opts?: RowQueryInput,
+  ): Promise<{
+    data: Row[];
+    meta: { limit: number; offset: number; aggregates?: Record<string, number> };
+  }>;
   get(table: string, pk: unknown): Promise<Row | null>;
   create(table: string, values: Row): Promise<Row>;
   update(table: string, pk: unknown, values: Row): Promise<Row | null>;
@@ -551,8 +611,9 @@ export function createVersionRegistry(): VersionRegistry & { reset(): void };
   finite JSON-safe values).
 - Schema cache key: `s|v1|${table.toLowerCase()}|${versions.get(table)}`, SchemaService normalizes the
   lookup key casing (requested names are resolved to the canonical stored name by driver introspection).
-- Executor bumps `versions` after successful insert/update/delete on that table. SchemaService bumps
-  after every DDL on that table. `SchemaService.invalidate(table)` also deletes the schema cache entry.
+- RowsService bumps `versions` after successful insert/update/delete on that table (before
+  `after` hooks run). SchemaService bumps after every DDL on that table.
+  `SchemaService.invalidate(table)` also deletes the schema cache entry.
 
 ### 4.5 DDL & SchemaService `[FROZEN]`
 
@@ -598,24 +659,34 @@ export type SchemaService = {
                                                          // Caches names + populates per-table cache from ONE
                                                          // introspectAll(missing) pass (no per-table calls).
   invalidate(table?: string): void;
-  ensureSchema(specs: TableSpec[]): Promise<void>;
-  createTable(spec: TableSpec): Promise<TableSchema>;    // rejects system prefix + existing (CONFLICT 409)
-  dropTable(name: string): Promise<void>;                // rejects system prefix (VALIDATION 400)
-  addColumn(table: string, col: ColumnSpec): Promise<TableSchema>;
-  dropColumn(table: string, col: string): Promise<TableSchema>;
-  createIndex(table: string, index: IndexSpec): Promise<TableSchema>;
+  ensureSchema(specs: TableSpec[]): Promise<void>;      // system-level, no CallCtx/RBAC/schema.* events
+  createTable(spec: TableSpec, ctx: CallCtx): Promise<TableSchema>;    // RBAC write + schema.createTable event
+  dropTable(name: string, ctx: CallCtx): Promise<void>;                // RBAC delete + schema.dropTable event
+  addColumn(table: string, col: ColumnSpec, ctx: CallCtx): Promise<TableSchema>;
+  dropColumn(table: string, col: string, ctx: CallCtx): Promise<TableSchema>;
+  createIndex(table: string, index: IndexSpec, ctx: CallCtx): Promise<TableSchema>;
+  dropIndex(table: string, name: string, ctx: CallCtx): Promise<TableSchema>;
 };
 export function createSchemaService(deps: {
   sql: SqlDriver;
   versions: VersionRegistry;
   cache?: SchemaCacheConfig;      // maxBytes default 2MiB, ttlMs default 60000
+  hooks?: HookRegistry;           // DDL hook dispatch (schema.*)
 }): SchemaService;
 ```
 - **No column hiding here.** `getTable` returns the raw introspected schema (including `_cms_users.password_hash`)
-  so the executor/hooks can compile writes that the system hooks rewrite (e.g. `password` → `password_hash`).
+  so RowsService/hooks can compile writes that the system hooks rewrite (e.g. `password` → `password_hash`).
   Protection of hidden columns is enforced at the surfaces: `auth/system-hooks.ts` (select/sort/filter/values
-  rejection + select rewrite + afterRead strip) and `routes/schema.ts` (strips `deps.hiddenColumns` from
-  `/schema` output, and `CmsClient.schema()` does the same).
+  rejection + select rewrite + `rows.select` `after` strip) and `routes/schema.ts` (strips
+  `deps.hiddenColumns` from `/schema` output, and `CmsClient.schema()` does the same).
+- **DDL hooks + RBAC live in SchemaService**: every DDL mutation method takes a required `CallCtx`
+  and runs initial identifier/system-table validation + RBAC (`createTable`/`addColumn`/`createIndex`
+  need `write` on the requested table; `dropTable`/`dropColumn`/`dropIndex` need `delete`) before
+  dispatching the matching `schema.*` event. All input is mutable; final structural validation runs
+  on final input, RBAC is not re-run for trusted hook retargeting, and `createTable` rollback
+  completes before throwing so `error` hooks observe failure after rollback. `ensureSchema` emits no
+  `schema.*` events. HTTP `/tables` routes parse bodies and call the service with `CallCtx` (no
+  duplicate RBAC in routes).
 - The table-name list is cached in a small ByteLru (same TTL as schema cache) so repeated `listAllSchemas()`
   calls cost zero driver queries. The list cache is cleared on createTable/dropTable/ensureSchema-with-changes/
   invalidate(undefined).
@@ -751,22 +822,33 @@ export type AuthSystem = {
     //   miss -> read `_cms_roles` row (missing => { tables: {}, folders: {} }), parse via parseRolePermissions.
     //   Any /items write to _cms_roles bumps the version => immediate in-isolate invalidation;
     //   out-of-band edits converge within ttlMs.
+  accessFor(role: string): Promise<RoleAccess>;
+    // CACHED role access: { panel, permissions } keyed by `_cms_roles` version + role.
   verifyLogin(identifier: string, password: string): Promise<UserRow | null>;
-  login(identifier: string, password: string, request: Request): Promise<{ user: UserRow; role: string } | null>;
-    // verifyLogin + onLogin hook (role override must exist else VALIDATION); null on bad creds
-  changePassword(username: string, currentPassword: string, newPassword: string): Promise<void>;
-    // validates new password (>= 8 chars), verifies current (mismatch -> FORBIDDEN 403), updates hash;
-    // bumps _cms_users version? no cache keys on _cms_users, but bump for consistency.
+  login(identifier: string, password: string, ctx: CallCtx): Promise<{ user: UserRow; role: string }>;
+    // Dispatches auth.login around the operation. `input` = { identifier } (password never exposed).
+    // Operation runs verifyLogin(finalInput.identifier, password); bad credentials throw
+    // HttpError(401,'UNAUTHENTICATED','Invalid credentials') so error hooks observe failed logins.
+    // Success result { user, role } is mutable by after hooks; a built-in system `after` hook
+    // validates that the final role is a string and exists in _cms_roles (VALIDATION 400).
+  changePassword(
+    username: string, currentPassword: string, newPassword: string, ctx: CallCtx,
+  ): Promise<void>;
+    // Dispatches auth.password around the operation. `input` = { username, newPassword } mutable;
+    // currentPassword is verified from the closure (never exposed in ctx); validates new password
+    // (>= 8 chars), mismatch -> FORBIDDEN 403, updates hash, bumps `_cms_users` version.
 };
 export function createAuthSystem(deps: {
   sql: SqlDriver; versions: VersionRegistry; adminRole: string;
   seedAdminUser?: { username: string; password: string };
-  hooks?: Hooks;
+  hooks?: HookRegistry;
   permissionsCache?: PermissionsCacheConfig;   // defaults: maxBytes 256*1024, ttlMs 60_000
 }): AuthSystem;
 ```
 - Login accepts identifier matched against `username` OR `email` (case-insensitive by collation).
 - `password_hash` never leaves `AuthSystem`. `UserRow` has no hash field.
+- `auth.login` meta carries the pre-login requester (`{ request?; caller? }`); `auth.logout` is
+  dispatched by the logout route around cookie clearing with meta `{ caller; request? }`.
 
 `src/auth/caller.ts`:
 ```ts
@@ -778,101 +860,174 @@ export function adminCaller(adminRole: string, permissions: RolePermissions): Ca
 export function roleCaller(role: string, permissions: RolePermissions): Caller;
   // { username: null, role, system: true, permissions }
 export function resolveCaller(req: Request, deps: {
-  auth: AuthSystem; hooks?: Hooks; secret: string;
+  auth: AuthSystem; hooks?: HookRegistry; secret: string;
 }): Promise<Caller>;
-  // 1. if hooks.authenticate: c = await authenticate(req); null => anonymousCaller(perms of '')
-  // 2. else: parse cms_session cookie; verifySession; valid => permissionsFor(payload.r),
-  //    Caller { username: payload.u, role: payload.r, system: false, permissions };
-  //    invalid/missing => anonymousCaller(permissionsFor(''))
+  // Dispatches auth.authenticate with meta { request } and input {}.
+  // Operation: if finalInput.caller !== undefined return it (Caller = short-circuit success,
+  //   null = short-circuit anonymous); else parse cms_session cookie / verifySession / accessFor,
+  //   invalid or missing => null.
+  // After hooks may replace the result (Caller | null); final null => anonymousCaller(accessFor('')).
 ```
-- Role lookup happens at login and per request via `permissionsFor(role)`. The cookie snapshots `u` and `r`.
+- Role lookup happens at login and per request via `accessFor(role)`. The cookie snapshots `u` and `r`.
   Role changes / user deletion apply at next login or session expiry (default 4h, `CMS_SESSION_TTL`).
+- Explicit `opts.caller` / programmatic helpers bypass `auth.authenticate`.
 
-`src/auth/system-hooks.ts` contains built-in hooks that make `_cms_users` / `_cms_roles` behave sanely under `/items`:
+`src/auth/system-hooks.ts` contains built-in `Hook[]` values that make `_cms_users` /
+`_cms_roles` behave sanely under `/items` and validate login roles:
 ```ts
 export const HIDDEN_COLUMNS: Record<string, string[]> = { _cms_users: ['password_hash'] };
-export function createSystemHooks(deps: { sql: SqlDriver; adminRole: string; hooks?: Hooks }): Hooks;
+export function createSystemHooks(deps: { sql: SqlDriver; adminRole: string }): Hook[];
 ```
-Rules (implemented in `beforeQuery` / `afterRead` / `afterWrite`, run BEFORE user hooks for `beforeQuery`,
-AFTER user hooks for `afterRead`/`afterWrite` via `composeHooks` in `create.ts`). **Table matching is
-case-insensitive**: hooks normalize `ctx.table` (`toLowerCase()`) so `_CMS_USERS`/`_cms_Users` receive
-the same rules as `_cms_users`:
+System hooks are registered before user hooks, so `rows.*` `before` phases run system -> user
+and `after` phases run user -> system. **Table matching is case-insensitive**
+(`ctx.input.table.toLowerCase()`), so `_CMS_USERS`/`_cms_Users` receive the same rules:
 - `_cms_users`:
-  - `select`: reject any reference to `password_hash` in `query.select`, `query.sort`, or filter columns
-    (`collectColumns`) → VALIDATION 400. If `query.select === null`, rewrite it to the public columns
-    `['username', 'email', 'role', 'created_at']` so `password_hash` is never even fetched (keeps it out
-    of the row cache).
-  - `insert`/`update`: reject `password_hash` in `values` (VALIDATION). If `values.password` present:
-    validate string length >= 8 (VALIDATION), hash into `values.password_hash`, delete `values.password`.
-    (`password_hash` is a normal schema column for the compiler, see §4.5.)
-  - `insert`/`update`: if `role` present it must exist in `_cms_roles` (VALIDATION). `email === ''` → null.
-    (Username format/an email format/uniqueness are enforced by SQLite constraints, UNIQUE violation
-    surfaces as CONFLICT 409 from executor's driver-error mapping, see invariant §5.9.)
-  - `insert`: after hook transforms, call `hooks.onCreateUser({ user: { username, email, role }, request })`.
-    Returned `{ role }` overrides and must exist (VALIDATION). (Default role `''`.)
-  - `delete`: **no last-admin/total-lockout guard** (removed by design, with recovery via an `onStartup`
-    hook / `seedAdminUser` / raw SQL, see §4.7 startup note).
-  - `afterRead`: strip `password_hash` from every row.
-  - `afterWrite`: for insert/update on `_cms_users`, strip `password_hash` from the returned result row
-    (so create/patch responses never leak it).
+  - `rows.select` `before`: reject any reference to `password_hash` in `query.select`,
+    `query.sort`, or filter columns (`collectColumns`) → VALIDATION 400. If `query.select === null`,
+    rewrite it to the public columns `['username', 'email', 'role', 'created_at']` so
+    `password_hash` is never even fetched (keeps it out of the row cache).
+  - `rows.insert`/`rows.update` `before`: reject `password_hash` in `values` (VALIDATION). If
+    `values.password` is present, validate string length >= 8 (VALIDATION), hash into
+    `values.password_hash`, delete `values.password`. If `role` is present it must exist in
+    `_cms_roles` (VALIDATION). `email === ''` → null. Default role on insert is `''` (public role).
+    (Username/email format and uniqueness are enforced by SQLite constraints; UNIQUE violations
+    surface as CONFLICT 409 from RowsService driver-error mapping, see invariant §5.9.)
+  - `rows.select` `after`: strip `password_hash` from every row.
+  - `rows.insert`/`rows.update` `after`: strip `password_hash` from the returned result row.
+  - **User-creation policy** is no longer coupled into the built-in hooks: use a user
+    `rows.insert` hook with `match: ctx => ctx.input.table.toLowerCase() === '_cms_users'` and a
+    `before` phase (system `before` hooks run first, so user hooks mutate after built-in
+    validation — trusted hook behavior).
 - `_cms_roles`:
-  - `insert`/`update`: if `table_permissions`/`folder_permissions` provided as an object → validate via
-    `parseRolePermissions` and canonicalize with `JSON.stringify`. If string → parse JSON, validate shapes
-    (unknown actions dropped), canonicalize. Invalid JSON → VALIDATION.
-  - `delete`: reject deleting `''` or `adminRole` (CONFLICT), reject deleting a role referenced by any
-    `_cms_users` row (CONFLICT).
-  - `update` on `adminRole` (or any role): **no admin wildcard/lockout guard**, so permissions may be
-    freely edited or stripped (subject only to permission-JSON validation/canonicalization).
+  - `rows.insert`/`rows.update` `before`: if `table_permissions`/`folder_permissions` is an object,
+    validate via `parseRolePermissions` and canonicalize with `JSON.stringify`; if a string, parse
+    JSON, validate shapes (unknown actions dropped), canonicalize. Invalid JSON → VALIDATION.
+    `panel_access` validation/canonicalization and the public-role panel restriction also apply.
+  - `rows.delete` `before`: reject deleting `''` or `adminRole` (CONFLICT), reject deleting a role
+    referenced by any `_cms_users` row (CONFLICT).
+  - `update` on `adminRole` (or any role): **no admin wildcard/lockout guard**, so permissions may
+    be freely edited or stripped (subject only to permission-JSON validation/canonicalization).
+- `auth.login` `after`: validate that the final `ctx.result.role` is a string and exists in
+  `_cms_roles` (VALIDATION 400).
 - `_cms_users`/`_cms_roles` item access is otherwise ordinary RBAC (`*` or explicit table key).
 - **Default admin recovery (by design)**: there is no engine lockout guard. A host that wants a
-  guaranteed admin creates/repairs it in an `onStartup` hook using `ctx.sql` and the exported
-  `hashPassword` helper (e.g. `INSERT OR IGNORE`/update a user with `role = adminRole`), and/or sets
-  `seedAdminUser` (seeds when `_cms_users` is empty). `migrate()` seeds the `''` and `adminRole` role
-  rows with `INSERT OR IGNORE`.
-- Driver uniqueness/constraint errors in the executor: catch SQLite/D1 errors whose message matches
-  `UNIQUE constraint failed` → `HttpError(409,'CONFLICT',...)`, `NOT NULL constraint failed` → VALIDATION 400.
+  guaranteed admin creates/repairs it in a `lifecycle.startup` `before` hook using
+  `ctx.input.sql` and the exported `hashPassword` helper (e.g. `INSERT OR IGNORE`/upsert a user
+  with `role = adminRole`), and/or sets `seedAdminUser` (seeds when `_cms_users` is empty).
+  `migrate()` seeds the `''` and `adminRole` role rows with `INSERT OR IGNORE`.
+- Driver uniqueness/constraint errors in RowsService: catch SQLite/D1 errors whose message matches
+  `UNIQUE constraint failed` → `HttpError(409,'CONFLICT',...)`, `NOT NULL constraint failed` →
+  VALIDATION 400.
 
-`src/core/hooks.ts` composition:
+`src/core/hooks.ts` — event hook registry/dispatcher (see `HOOKS_PLAN.md` §3–§4):
 ```ts
-export const defaultHooks: Hooks;
-export function composeHooks(...hooks: (Hooks | undefined)[]): Hooks;
-  // field-wise: auth hooks: first defined function only (authenticate, onLogin, onCreateUser).
-  // beforeQuery: run each in FORWARD order with the same ctx (mutations visible to the next).
-  // afterRead / afterWrite: run each in REVERSE order (middleware semantics), threading the returned
-  //   value (undefined keeps the current value). So composeHooks(systemHooks, userHooks) gives:
-  //   beforeQuery: system -> user; afterRead/afterWrite: user -> system (system strip/guards last).
-  // onFileAccess: run each in forward order.
+export type HookServices = { rows: RowsService; files: FileService; schema: SchemaService };
+export type PreparedHookEvent<E extends HookEvent> = {
+  hasAfter: boolean;
+  runBefore(input: HookEventInput<E>): Promise<void>;
+  runAfter(input: HookEventInput<E>, result: HookEventResult<E>): Promise<HookEventResult<E>>;
+  runError(
+    input: HookEventInput<E>,
+    error: unknown,
+    phase: 'before' | 'operation' | 'after',
+    result?: HookEventResult<E>,
+  ): Promise<void>;
+};
+export type HookRegistry = {
+  dispatch<E extends HookEvent>(
+    event: E,
+    base: HookEventBase<E>,
+    input: HookEventInput<E>,
+    operation: (input: HookEventInput<E>) => Promise<HookEventResult<E>>,
+  ): Promise<HookEventResult<E>>;
+  prepare<E extends HookEvent>(
+    event: E,
+    base: HookEventBase<E>,
+    input: HookEventInput<E>,
+  ): PreparedHookEvent<E>;
+};
+export function createHookRegistry(deps?: {
+  system?: Hook[];
+  user?: Hook[];
+  getServices?: () => HookServices;   // lazy provider; services reference the registry
+}): HookRegistry;
+export async function runHookEvent<E extends HookEvent>(
+  hooks: HookRegistry | undefined,
+  skipHooks: boolean | undefined,
+  event: E,
+  base: HookEventBase<E>,
+  input: HookEventInput<E>,
+  operation: (input: HookEventInput<E>) => Promise<HookEventResult<E>>,
+  opts?: { cloneResult?: boolean },
+): Promise<HookEventResult<E>>;
 ```
+- Registry creation validates every hook: event must be an exact `HookEvent`, a known-domain
+  wildcard (`<domain>.*`), or `*`; `match`/`before`/`after`/`error` must be functions when present.
+  Invalid wiring throws a plain `Error`.
+- Dispatch: match hooks in registration order (system first, then user); evaluate `match` once
+  synchronously against a read-only snapshot (`event`, meta, read-only input, no service handles);
+  a thrown `match` propagates before any phase. `before` runs forward with mutable `ctx.input`
+  (throw denies: no operation/after, error hooks run). Operation runs with final input. `after`
+  runs reverse with mutable `ctx.result` and void return; a throw skips remaining `after`, triggers
+  error hooks, and propagates without undoing committed work. `error` runs reverse as an observer;
+  each handler is awaited in try/catch and its failures are swallowed; the original error
+  propagates unchanged. All phases are sequential.
+- Contexts include `ctx.caller`/`ctx.request` per event meta, `ctx.input`, `ctx.result` (after),
+  and service handles `ctx.rows`/`ctx.files`/`ctx.schema` (from the lazy `getServices` provider).
+  No wrapper/facade type and no partial-override bag.
+- `skipHooks: true` in `CallCtx` bypasses `runHookEvent` dispatch for that nested service call
+  (system and user hooks) while RBAC/validation/cache/version updates still run.
+- `cloneResult: true` (used by `rows.select`) deep-clones the operation result before `after`
+  only when `prepared.hasAfter` is true.
 
-### 4.8 Executor, hooks runner, startup `[FROZEN]`
+### 4.8 RowsService, hooks runner, startup `[FROZEN]`
 
-`src/core/execute.ts`:
+`src/core/rows-service.ts` (renamed from `Executor` / `src/core/execute.ts`; factory
+`createRowsService`, formerly `createExecutor`):
 ```ts
-export type Executor = {
+export type RowsService = {
   select(table: string, query: SelectQuery, ctx: CallCtx): Promise<Row[]>;
+  selectWithAggregates(
+    table: string,
+    query: SelectQuery,
+    aggregates: AggregateSpec[],
+    ctx: CallCtx,
+  ): Promise<{ rows: Row[]; aggregates: Record<string, number> }>;
   insert(table: string, values: Row, ctx: CallCtx): Promise<Row>;
   update(table: string, pk: unknown, values: Row, ctx: CallCtx): Promise<Row | null>;
   delete(table: string, pk: unknown, ctx: CallCtx): Promise<boolean>;
 };
-export function createExecutor(deps: {
+export function createRowsService(deps: {
   sql: SqlDriver; schema: SchemaService; versions: VersionRegistry;
-  cache: ByteLru<Row[]> | null; hooks?: Hooks;
-}): Executor;
+  cache: ByteLru<Row[]> | null; hooks?: HookRegistry;
+}): RowsService;
 ```
 Pipeline per operation (fixed):
 1. `schema.getTable(table)` (404 if missing). System tables ARE allowed here (RBAC + system hooks guard them).
 2. Permission check: `canTable(ctx.caller.permissions, table, action)` else throw `denied(ctx.caller)`.
-3. Build hook ctx, `runBeforeQuery(hooks, ctx)` (may mutate `query`/`values`, or throw HttpError).
-4. Validate: select → `validateSelectQuery`, insert/update → column checks happen in compile.
-5. Compile via §4.3 compilers.
-6. Select only: if `cache` non-null, look up key `q|v1|${versions.get(table)}|${sql}|${JSON.stringify(params)}`.
-   Hit → rows = cached, Miss → `sql.all(sql, params)` and store rows (including empty arrays).
-7. Insert/update/delete: execute via `sql.all` (RETURNING) / `sql.run`, map driver constraint errors
-   (UNIQUE → 409, NOT NULL → 400), on success `versions.bump(table)`.
-   Insert → first returned row. Update → row or null. Delete → `changes > 0`.
-8. `runAfterRead` / `runAfterWrite`.
-9. Cache stores rows BEFORE `afterRead`. When `hooks.afterRead` exists, the executor
-   `structuredClone`s cached rows before passing to the hook so cache values are never mutated.
+3. Dispatch the matching `rows.select` / `rows.insert` / `rows.update` / `rows.delete` event with
+   meta `{ caller: ctx.caller, request? }` and mutable input (`{ table, query }`, `{ table, values }`,
+   `{ table, pk, values }`, `{ table, pk }`). `match` sees a read-only snapshot; `before` hooks run
+   system -> user and mutate input (including `table`, `pk`, `values`, `query`).
+4. Validate with **final** input: if `before` retargeted the table, re-resolve the schema for the
+   final table; validate/compile using final input. Retargeting is trusted (RBAC is not re-run).
+5. Execute the operation. Driver constraint errors are mapped inside the operation
+   (UNIQUE → 409, NOT NULL → 400) before `error` hooks run.
+   - Select (including aggregates): one `rows.select` event; before changes affect both rows and
+     aggregates. Cache key uses the final canonical table/version. Cache stores rows **before**
+     `after` hooks; when any matched hook has `after`, `cloneResult` deep-clones rows before
+     `after` (otherwise no clone). After changes affect rows only, not `meta.aggregates.count`.
+   - Insert/update/delete: execute via `sql.all` (RETURNING) / `sql.run`. On success bump
+     `versions.bump(finalTable)` **before** `after` hooks run. Insert → returned row; update → row
+     or null; delete → `changes > 0` (`boolean`).
+6. `after` hooks run in reverse (user -> system) on the resolved result (including `null`/`false`);
+   they mutate `ctx.result` and return `void`. A throw skips remaining `after`, triggers error
+   hooks, and fails the response without undoing committed work.
+7. `error` hooks run in reverse as observers when `before`/operation/`after` throws; their own
+   failures are swallowed and the original error propagates unchanged.
+
+`rows.update => null` and `rows.delete => false` are resolved results, not errors: `after` runs
+with that value and `error` does not run; route-level 404 handling is outside hooks.
 
 `src/core/startup.ts`:
 ```ts
@@ -884,15 +1039,21 @@ export function createStartupGate(deps: {
   getConfig: (env: unknown) => CmsConfig;
   systemMigrate: (config: CmsConfig) => Promise<void>;
   schema: SchemaService;          // StartupCtx.ensureSchema delegates to schema.ensureSchema(specs)
+  hooks?: HookRegistry;
 }): StartupGate;
 ```
 - `ensureStarted(env)`: memoized promise per gate instance (one per `createCms`). Resolves config →
-  `systemMigrate(config)` → each `onStartup` hook sequentially with
-  `{ sql, blob, config, ensureSchema: (specs) => deps.schema.ensureSchema(specs) }`.
-  (User hooks use the service method, which rejects `_cms_*` specs and keeps the schema/list caches
-  coherent, `AuthSystem.migrate` uses the standalone `ensureSchema()` which allows system tables.)
-  On rejection: reset memoized promise to null and rethrow.
-- `migrate(env)`: resolves config and runs `systemMigrate` only (no hooks, no memoization).
+  `systemMigrate(config)` → dispatches `lifecycle.startup` via `runHookEvent` with
+  `input = { sql, blob, config, ensureSchema: (specs) => deps.schema.ensureSchema(specs) }`
+  (operation is a no-op). `before` hooks are the startup work, sequential in declaration order with
+  one shared mutable input object; `after` hooks run reverse after all `before` complete; a
+  `before`/`after` throw triggers `error` hooks and rejects/resets the memoized promise.
+  (`StartupCtx.ensureSchema` uses the service method, which rejects `_cms_*` specs, keeps the
+  schema/list caches coherent, and emits no `schema.*` events; `AuthSystem.migrate` uses the
+  standalone `ensureSchema()` which allows system tables.)
+- On rejection: reset memoized promise to null and rethrow.
+- `migrate(env)`: resolves config and runs `systemMigrate` only (no `lifecycle.startup`, no
+  memoization).
 - Concurrent `ensureStarted` calls share the same promise.
 
 ### 4.9 File service `[FROZEN]`
@@ -903,31 +1064,53 @@ export type FileService = {
   head(key: string, ctx: CallCtx): Promise<BlobMeta | null>;
   get(key: string, ctx: CallCtx, opts?: { range?: { offset: number; length: number } }): Promise<BlobObject | null>;
   put(key: string, body: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array,
-      meta: { contentType?: string; custom?: Record<string, string> }, ctx: CallCtx): Promise<BlobMeta>;
+      meta: { contentType?: string; custom?: Record<string, string> }, ctx: CallCtx,
+      preconditions?: FilePutPreconditions): Promise<BlobMeta>;
   delete(key: string, ctx: CallCtx): Promise<boolean>;
-  list(dir: string, opts: { cursor?: string; limit?: number }, ctx: CallCtx):
+  list(dir: string, opts: { cursor?: string; limit?: number; includeHidden?: boolean }, ctx: CallCtx):
     Promise<{ entries: FileEntry[]; cursor: string | null }>;
+  move(from: string, to: string, opts: { overwrite?: boolean }, ctx: CallCtx): Promise<BlobMeta>;
+  movePrefix(fromPrefix: string, toPrefix: string,
+             opts: { overwrite?: boolean; limit?: number; cursor?: string }, ctx: CallCtx):
+    Promise<FileMoveBatchResult>;
+  deleteKeys(keys: string[], ctx: CallCtx): Promise<FileDeleteBatchResult>;
+  deletePrefix(prefix: string, opts: { limit?: number; cursor?: string }, ctx: CallCtx):
+    Promise<FileDeleteBatchResult>;
 };
-export function createFileService(deps: { blob: BlobStore; hooks?: Hooks }): FileService;
+export function createFileService(deps: { blob: BlobStore; hooks?: HookRegistry }): FileService;
 ```
 Rules:
-- Object ops normalize key with `normalizeKey` (VALIDATION on bad path).
+- Object ops normalize key with `normalizeKey` (VALIDATION on bad path). Path validation happens
+  before permission checks (bad keys are 400 even for anonymous callers).
 - `list`: `dir` normalized with `normalizePrefix` (`''` or ends with `/`). Requires `canFolder(perm, dir, 'read')`
   else `denied(caller)`. For `dir === ''` (root): allow when the role has ANY folder permission that includes
   `'read'` (including `'*'`), then filter entries by `canFolder(perm, entry.key, 'read')` per entry.
-  Otherwise `denied(caller)`. Path validation happens before permission checks (bad keys are 400 even
-  for anonymous callers).
+  Otherwise `denied(caller)`.
   - Clamp limit: opts.limit ?? 200. If provided it must be a finite number (non-finite → HttpError 400
     VALIDATION), truncate fractional values with Math.trunc, then clamp 1..1000. Calls
     `blob.list({ prefix: dir, cursor, delimiter: '/', limit })`.
   - Entries = folder entries from `prefixes` (`{ name: lastSegment(prefix before trailing '/'), key: prefix, isFolder: true }`)
     followed by file entries from `items` (`{ name: basename(key), key, isFolder: false, size, uploaded, etag, contentType }`),
-    filtered by `canFolder(perm, entry.key, 'read')` (for folders check the folder prefix).
-    Then sorted lexicographically by `name` within folders and within files.
+    filtered by `canFolder(perm, entry.key, 'read')` (for folders check the folder prefix) and by
+    dotfile hiding unless `includeHidden` is true. Then sorted lexicographically by `name` within
+    folders and within files.
   - Returns `cursor` from blob store (null when done).
 - Actions: head/get/list → `read`, put → `write`, delete → `delete`.
-- `onFileAccess(hooks, { op, key?, prefix?, caller, request })` runs after permission check, before blob op.
-  Throws HttpError to deny.
+- **Hook dispatch**: event-specific `files.read` (`kind: 'head' | 'get'`), `files.list`,
+  `files.write`, `files.delete`, `files.move` run after initial path normalization/validation and
+  folder RBAC on the requested path, before the blob operation. `before` hooks mutate input (path
+  fields, meta, prefix, overwrite, etc.); final paths are structurally re-normalized/validated
+  before the blob operation; folder RBAC is **not** re-run for trusted hook retargeting. The
+  request body stream is not exposed to `files.write` hooks. Conditional PUT preconditions run
+  inside the operation after `before` hooks (so 412 failures are visible to `error` hooks).
+- **Batch hooks** (`deleteKeys`, `deletePrefix`, `movePrefix`): one event occurrence per
+  key/plan. Normalize + initial per-key RBAC preflight, then prepare every occurrence and run
+  **all** `before` phases before any mutation; normalize/validate final mutated paths and perform
+  conflict preflight on final destinations; then execute sequentially with per-item
+  operation/`after`/`error`. A preflight `before` throw aborts the whole batch with no writes
+  (failing item's `error` hooks run); a per-item `after` throw is recorded as that item's failed
+  entry. Resolved `files.delete => false` and `files.read => null` run `after`, not `error`.
+  Route-level 404/416 after the service resolves are outside hook error phases.
 - `get` passes range through to `blob.get`, and `put` returns driver meta or falls back to `head(key)`.
 - No filtering/sorting DSL for files.
 
@@ -1035,13 +1218,16 @@ Route table (all under `${api}`):
 Route details:
 - Role/user rows are managed only via `/items/_cms_roles` / `/items/_cms_users` (no alias routes).
 - DDL endpoints reject system-prefixed table names with VALIDATION 400 regardless of permissions.
-- DDL permission helper in `routes/tables.ts`: `requireTable(caller, table, action)` → `canTable` else `denied(caller)`.
-- `/items` list: `parseRowQuery` then `executor.select`. `:pk` via `parsePk`. `PATCH` body keys:
+- DDL RBAC and hook dispatch live in `SchemaService`: `/tables` routes parse bodies/params and call
+  `schema.createTable/dropTable/addColumn/dropColumn/createIndex/dropIndex` with an explicit
+  `CallCtx` (`{ caller, request }`). `dropIndex` maps to `DELETE /tables/:table/indexes/:name`
+  (`delete` on table).
+- `/items` list: `parseRowQuery` then `rows.select`. `:pk` via `parsePk`. `PATCH` body keys:
   reject pk column in body (VALIDATION). `POST`/`PATCH` body via `coerceBody`.
   **Permission check before schema/validation**: every `/items` handler first checks
   `canTable(ctx.caller.permissions, table, <action>)` (read for GET, write for POST/PATCH, delete for
   DELETE) and throws `denied(ctx.caller)` on failure, so anonymous callers get 401 before any
-  table-existence/validation/body work, authenticated-lacking callers get 403. The executor repeats the
+  table-existence/validation/body work, authenticated-lacking callers get 403. RowsService repeats the
   check as defense in depth.
 - **HEAD error responses are bodyless**: when `fetch` returns an error response for a HEAD request
   (404/405/500 from error helper/envelope), the response has the same status/headers and a null body.
@@ -1056,9 +1242,11 @@ Route details:
   `deps.hiddenColumns` (`HIDDEN_COLUMNS` passed from create.ts) from each returned `TableSchema.columns`
   / `primaryKey` before serializing.
 - `/files` binary: `GET` emits `Content-Type` (meta.contentType ?? 'application/octet-stream'),
-  `Content-Length`, `ETag` (quoted if present), `Accept-Ranges: bytes`, `Cache-Control: no-store`,
-  `If-None-Match` → 304 (empty), single `Range: bytes=a-b` / `bytes=a-` → 206 + `Content-Range`,
-  unsatisfiable → 416 JSON error envelope (`VALIDATION`). Directory vs object: trailing '/' or path empty = dir.
+  `Content-Length`, `ETag` (quoted if present), `Accept-Ranges: bytes` (binary file responses do
+  **not** set `Cache-Control`, so browsers/media elements cache and revalidate with the ETag; JSON
+  API responses still use `Cache-Control: no-store`), `If-None-Match` → 304 (empty), single
+  `Range: bytes=a-b` / `bytes=a-` → 206 + `Content-Range`, unsatisfiable → 416 JSON error envelope
+  (`VALIDATION`). Directory vs object: trailing '/' or path empty = dir.
 - Directory listing params: `limit` (default 200, clamp 1..1000), `cursor` (opaque). Unknown params ignored.
 - `/files` path routing: route `['files', '*']` catch-all handles both, handler checks trailing slash / empty.
 - `/auth/login` body `{ identifier, password }`, sets cookie `cms_session` with
@@ -1069,11 +1257,11 @@ Route details:
 
 Routes module factory signatures (each returns `RouteDef[]`):
 ```ts
-// routes/items.ts   createItemRoutes(deps: { executor: Executor; schema: SchemaService; cfg: CmsConfig }): RouteDef[]
+// routes/items.ts   createItemRoutes(deps: { rows: RowsService; schema: SchemaService; cfg: CmsConfig }): RouteDef[]
 // routes/schema.ts  createSchemaRoutes(deps: { schema: SchemaService; hiddenColumns?: Record<string, string[]> }): RouteDef[]
 // routes/tables.ts  createTableRoutes(deps: { schema: SchemaService }): RouteDef[]
 // routes/files.ts   createFileRoutes(deps: { files: FileService }): RouteDef[]
-// routes/auth.ts    createAuthRoutes(deps: { auth: AuthSystem; secret: string; sessionTtlSec: number; basePath: string }): RouteDef[]
+// routes/auth.ts    createAuthRoutes(deps: { auth: AuthSystem; secret: string; sessionTtlSec: number; basePath: string; hooks?: HookRegistry }): RouteDef[]
 ```
 
 ### 4.11 Public wiring (`src/create.ts`, `src/index.ts`)
@@ -1087,34 +1275,41 @@ Per constructor (one instance per isolate, module-scoped):
   caches, startup gate) is reused for all later calls (Workers bindings are stable within an isolate).
 - Normalize config: `basePath` default `/admin` (must start with '/', trailing '/' stripped unless '/'),
   `adminRole` default `'admin'`, `sessionTtlSec` default 14400, `defaultLimit` 50, `maxLimit` 200,
-  cache defaults, `hooks`, `assets: config.assets ?? defaultAssets` (placeholder `index.html` out of the box).
-  **`secret` is required**: missing/non-string/empty throws a plain config `Error` at wiring/startup
-  (fail fast, not a 500 on first login).
-- `fetch` resolves the caller inside the error-envelope try/catch: an `authenticate` hook or role lookup
-  throwing `HttpError` (401/403/…) produces a normal JSON error `Response`, never a rejected promise.
-  Only wiring/config errors and startup-gate failures reject `fetch`.
+  cache defaults, `hooks: config.hooks ?? []`, `assets: config.assets ?? defaultAssets` (placeholder
+  `index.html` out of the box). `config.hooks` must be an array (else plain `Error`); hook objects are
+  validated by `createHookRegistry` at wiring. **`secret` is required**: missing/non-string/empty throws
+  a plain config `Error` at wiring/startup (fail fast, not a 500 on first login).
+- `fetch` resolves the caller inside the error-envelope try/catch: an `auth.authenticate` hook or role
+  lookup throwing `HttpError` (401/403/…) produces a normal JSON error `Response`, never a rejected
+  promise. Only wiring/config errors and startup-gate failures reject `fetch`.
 - `CmsClient.query(table, q)` rejects a non-plain-object `q` (null/undefined/array) with HttpError(400,
   'VALIDATION') instead of a TypeError.
-- Build: `versions`, `cache` (`ByteLru` or null), `schema` (`createSchemaService({ sql, versions, cache })`),
-  composed hooks `composeHooks(createSystemHooks({...}), config.hooks)` for query hooks
-  (auth hooks `authenticate/onLogin/onCreateUser` come from `config.hooks`, `onCreateUser` may be either, and
-  system-hooks invokes `config.hooks?.onCreateUser`), `executor` (with the composed hooks), `fileService`
-  (with `config.hooks`), `authSystem` (with `config.hooks`, `config.permissionsCache`), `startupGate`
-  (with `authSystem.migrate` and `schema`), all route factories (`createSchemaRoutes` receives
-  `hiddenColumns: HIDDEN_COLUMNS`), router.
+- Build: `versions`, `cache` (`ByteLru` or null), `systemHooks = createSystemHooks({ sql, adminRole })`,
+  one `hookRegistry = createHookRegistry({ system: systemHooks, user: config.hooks ?? [], getServices })`
+  with a lazy `getServices: () => ({ rows, files, schema })` provider to break wiring cycles;
+  `schema` (`createSchemaService({ sql, versions, cache, hooks: hookRegistry })`), `files`
+  (`createFileService({ blob, hooks: hookRegistry })`), `rows` (`createRowsService({ sql, schema,
+  versions, cache, hooks: hookRegistry })`), `auth` (`createAuthSystem({ sql, versions, adminRole,
+  seedAdminUser, hooks: hookRegistry, permissionsCache })`), `startup` (`createStartupGate({ getConfig,
+  systemMigrate: () => auth.migrate(), schema, hooks: hookRegistry })`), all route factories
+  (`createItemRoutes({ rows, schema, cfg })`, `createTableRoutes({ schema })`, `createFileRoutes({ files
+  })`, `createAuthRoutes({ auth, secret, sessionTtlSec, basePath, hooks: hookRegistry })`,
+  `createSchemaRoutes` receives `hiddenColumns: HIDDEN_COLUMNS`), router. No hook composition helpers
+  and no separate startup config field.
 - `ensureStarted(env)` → startup gate.
 - `fetch(req, env, opts)`:
   1. Parse URL. If pathname is not `basePath` nor starts with `basePath + '/'` (special-case `basePath === '/'`:
      everything matches) → return `null`.
   2. `await ensureStarted(env)`.
   3. If pathname is within `${api}` zone:
-     - caller = `opts?.caller` (use as-is: system or explicit) else `await resolveCaller(req, { auth, hooks: config.hooks, secret })`.
+     - caller = `opts?.caller` (use as-is: system or explicit) else `await resolveCaller(req, { auth, hooks: hookRegistry, secret })`.
      - `matchRoute(routes, method, apiSubPath)`. No_match → 404 JSON, method_not_allowed → 405 JSON + `Allow`.
      - run handler with `RequestContext`, catch → `toErrorResponse`.
   4. Else asset zone: `assetsHandler(method, path)`, non-null return, null → 404 JSON (`NOT_FOUND`).
 - `connect(env, caller?)`: ensureStarted → caller default `anonymousCaller(await auth.permissionsFor(''))`.
-  Returns `CmsClient` using executor/fileService/`schema` with `{ caller }` CallCtx. `list(table, opts)`
-  parses `opts.filter` with `parseFilter` + `validateFilter` and applies defaults/clamps like HTTP.
+  Returns `CmsClient` using RowsService/fileService/`schema` with explicit `CallCtx` (`{ caller,
+  request? }`). `list(table, opts)` parses `opts.filter` with `parseFilter` + `validateFilter` and
+  applies defaults/clamps like HTTP.
   `schema()` returns schemas visible to caller using the same rule as `/schema`:
   `schema.listAllSchemas({ includeSystem: true })` filtered by `anyTablePermission`, with `HIDDEN_COLUMNS`
   stripped from columns/primaryKey.
@@ -1122,9 +1317,9 @@ Per constructor (one instance per isolate, module-scoped):
 - `as(env, role)`: `roleCaller(role, await auth.permissionsFor(role))`.
 - `asUser(env, username)`: look up user row (404 if missing), permissionsFor(role), Caller
   `{ username, role, system: false, permissions }`.
-- `migrate(env)` → startup gate `migrate`.
+- `migrate(env)` → startup gate `migrate` (system migration only; no `lifecycle.startup`).
 - `index.ts` exports: `createCms`, all of `types.ts`, `HttpError`, `ErrorCode`, `defaultAssets`,
-  `hashPassword` (for `onStartup` / maintenance scripts that create default admin users).
+  `hashPassword` (for `lifecycle.startup` hooks / maintenance scripts that create default admin users).
 
 ### 4.12 Cloudflare adapters + env
 
@@ -1186,15 +1381,21 @@ Env conventions (host reads these, not the CMS):
    `validateIdent` or introspected schema/DDL builders.
 3. Everything is permission-checked via `canTable`/`canFolder`. There is **no admin bypass flag**:
    `*` includes system tables, and permission parsing fails closed (malformed = no permissions).
-4. Cache key contains the table version. Writes/DDL bump it. Cache never holds post-hook data.
-   `afterRead` never mutates cached arrays (clone when hook exists).
-5. Startup: system migration before user hooks. Hooks sequential, failure resets the gate and propagates.
-   No `_cms_meta` table exists anywhere.
+4. Cache key contains the table version. Writes/DDL bump it. Cache never holds post-hook data;
+   `rows.select` `after` hooks never mutate cached arrays (deep-clone via `cloneResult` when any
+   matched hook has an `after` phase).
+5. Startup: system migration before the `lifecycle.startup` hook event. Hooks sequential, failure
+   triggers `error` hooks, resets the gate, and propagates. No `_cms_meta` table exists anywhere.
 6. `_cms_users.password_hash` never leaves the engine (not in `/schema` or `CmsClient.schema()` output,
    not selectable/sortable/filterable, not accepted in values, never in returned rows, and not fetched by
    `select *` because the system hook rewrites null select to public columns), `_cms_users`/`_cms_roles` writes
-   enforce the rules in §4.7 regardless of table-name casing. (The raw schema and executor still know
+   enforce the rules in §4.7 regardless of table-name casing. (The raw schema and RowsService still know
    the column so write hooks can set it.)
+15. Hooks: every hook event pattern/handler is validated at wiring (plain `Error`); dispatch order is
+    system-before-user for `before`, user-reverse-then-system-reverse for `after`/`error`; `match`
+    evaluates once synchronously on a read-only snapshot; hooks call service handles with explicit
+    `CallCtx` and `skipHooks: true` suppresses all nested hook dispatch while RBAC/validation/cache
+    still run. No wrapper/facade or partial-override types exist.
 7. `http/**` is the only layer constructing `Response`, envelopes/status codes match §4.10.
 8. No runtime deps, relative imports end in `.ts`, type-only imports use `import type`, erasable TS only.
 9. Driver UNIQUE violations → 409 CONFLICT, NOT NULL violations → 400 VALIDATION. Missing table → 404.
@@ -1273,34 +1474,44 @@ Depends on: Wave 0.
 ### Wave 2: Services (3 parallel delegates)
 Depends on: Wave 1.
 
-**2A: Executor, hooks composition, startup gate.** Owns `src/core/hooks.ts`, `src/core/execute.ts`,
+**2A: RowsService, hook registry, startup gate.** Owns `src/core/hooks.ts`, `src/core/rows-service.ts`,
 `src/core/startup.ts`, `test/{execute,startup}.test.ts`.
-- Goal: §4.8 and §4.7 `defaultHooks`/`composeHooks`.
-- Completeness: RBAC before hooks (deny 401/403), system tables allowed through executor, `beforeQuery`
-  mutations observable, cache key includes version, version bump on write invalidates, afterRead clone,
-  update/delete missing pk null/false, insert returning row, driver UNIQUE → 409 / NOT NULL → 400 mapping.
-  Startup gate ordering, sequential hooks, failure reset/retry, concurrent sharing, migrate-only-system,
-  `composeHooks` field semantics (beforeQuery forward chain, afterRead/afterWrite REVERSE order threading,
-  auth hooks first-defined, onFileAccess forward).
+- Goal: §4.8, §4.7 hook registry, and `HOOKS_PLAN.md` §3–§4.
+- Completeness: RBAC before hooks (deny 401/403), system tables allowed through RowsService, pattern
+  matching/validation, system-before-user `before` and reverse `after`/`error` ordering, `match` single
+  evaluation snapshot, trusted `rows.*` input mutation with final schema resolution, cache key includes
+  version, version bump on write invalidates, `rows.select` `after` clone only when `hasAfter`,
+  update/delete missing pk null/false (after runs, error does not), insert returning row, driver
+  UNIQUE → 409 / NOT NULL → 400 mapping inside the operation. Startup gate ordering,
+  `lifecycle.startup` sequential `before`/reverse `after`/`error` hooks, failure reset/retry, concurrent
+  sharing, migrate-only-system (no startup event), service handles `ctx.rows`/`ctx.files`/`ctx.schema`
+  with explicit `CallCtx`/`skipHooks`.
 
 **2B: Auth.** Owns `src/auth/{password,session,system,caller,system-hooks}.ts`,
 `test/{auth,system-hooks}.test.ts`.
 - Goal: §4.7.
 - Completeness: password hash/verify/malformed, session sign/verify/tamper/expiry, cookie serialize/parse,
   `migrate()` seeding (public, wildcard admin role, optional admin user), idempotent, preserves edits,
-  `verifyLogin` username or email, `login` + `onLogin` override/deny, `changePassword`, `permissionsFor`
-  missing role empty AND cached (spy: second call no SQL, version bump on `_cms_roles` forces refetch,
-  TTL expiry with injected clock), `migrate()` seeds in a single `sql.batch` and bumps `_cms_roles`,
-  `resolveCaller` cookie/anonymous/custom-authenticate/deleted role, system-hooks:
-  password_hash hidden from select/sort/filter/values, virtual password hashing + validation, role FK
-  validation, onCreateUser override/deny, role delete guards (public, admin, in-use), permission JSON
-  validation/canonicalization, afterRead strip (lockout/last-admin guards REMOVED by design, per §4.7).
+  `verifyLogin` username or email, `login`/`changePassword` explicit `CallCtx` + `auth.login`/
+  `auth.password` events, bad login credentials throw 401 internally (error hooks observe), login result
+  role mutation by `after` hooks validated by built-in system `after` hook, `auth.authenticate`
+  before short-circuit `Caller | null` / after result override, `auth.logout` event, `permissionsFor`/
+  `accessFor` caching (spy: second call no SQL, version bump on `_cms_roles` forces refetch, TTL expiry
+  with injected clock), `migrate()` seeds in a single `sql.batch` and bumps `_cms_roles`,
+  `resolveCaller` cookie/anonymous/deleted role, system-hooks: password_hash hidden from
+  select/sort/filter/values, virtual password hashing + validation, role FK validation, role delete
+  guards (public, admin, in-use), permission JSON validation/canonicalization, `rows.select` after
+  strip, user-creation policy via user `rows.insert` hook on `_cms_users` (lockout/last-admin guards
+  REMOVED by design, per §4.7).
 
 **2C: File service.** Owns `src/files/service.ts`, `test/files.test.ts`.
 - Goal: §4.9.
 - Completeness: permissions per op (401/403), path normalization, get/head/put/delete, range pass-through,
   list(dir) mapping (folders first, names, filtering by read permission, root listing rule), limit
-  default/clamp, cursor pass-through, onFileAccess hook + denial, key normalization before hook.
+  default/clamp, cursor pass-through, event-specific `files.read`/`list`/`write`/`delete`/`move` hooks
+  after normalization/RBAC, final mutated path validation, conditional PUT preconditions after `before`
+  hooks, batch `prepare` preflight (all `before` phases before any mutation), per-item `after`/`error`,
+  conflict preflight on final destinations.
 
 ### Wave 3: HTTP infrastructure (2 parallel delegates)
 Depends on: Wave 2.
@@ -1353,18 +1564,23 @@ Depends on: Wave 4.
 - Goal: §4.11 public API and full wiring.
 - Completeness: basePath matching (`/admin` exact, `/admin/...`, `/administrator` → null), asset zone vs
   API zone, `caller` override on fetch, `connect`/`admin`/`as`/`asUser`, client methods, ensureStarted before
-  every operation, startup once per instance, startup failure rejection, `migrate` system-only, e2e:
+  every operation, startup once per instance, startup failure rejection, `migrate` system-only (no
+  `lifecycle.startup`), wiring validation rejects non-array hooks/invalid patterns, registry wired with
+  system hooks + user `Hook[]` + lazy service provider, hooks calling `ctx.rows`/`ctx.files`/`ctx.schema`
+  with explicit `CallCtx`/`skipHooks`, e2e:
   migrate → login → create table via DDL (with `*` role) → items CRUD → cache hit/miss + write/DDL
   invalidation → manage user via `/items/_cms_users` (password hashing, no hash leaks) → manage role via
   `/items/_cms_roles` → files upload/download/list/delete → RBAC denial → role change only visible after
   re-login (cookie snapshot). Whole repo typechecks.
 
-**5B: Docs.** Owns `README.md`, `examples/cloudflare-worker.ts` (not in tsconfig).
+**5B: Docs.** Owns `README.md`, `PLAN.md`, `examples/cloudflare-worker.ts` (not in tsconfig).
 - Goal: usage docs + concrete CF worker example: host dependency `"@ikan/cms": "file:../ikan-cms"`,
   imports from `@ikan/cms`, `@ikan/cms/cloudflare`, `@ikan/cms/assets`, bindings (`DB` D1, `MEDIA` R2),
-  env vars, mounting alongside an existing app, session/TTL explanation. Hooks examples, permission JSON
-  examples (including `*` = admin). Startup hook with `ensureSchema`, caveats (per-isolate cache, TTL
-  staleness, role snapshot until re-login, 4h default, `file:` dev watcher restart).
+  env vars, mounting alongside an existing app, session/TTL explanation. Event-based hook examples
+  (exact/wildcard patterns, `match`, `before`/`after`/`error`, service calls with `CallCtx`/`skipHooks`),
+  permission JSON examples (including `*` = admin). Hooks defined inside the config resolver to close
+  over `env`; `lifecycle.startup` hook with `ensureSchema`, caveats (per-isolate cache, TTL staleness,
+  role snapshot until re-login, 4h default, `file:` dev watcher restart).
 - Completeness: every snippet matches frozen public API. No invented signatures.
 
 ### Wave 6: Audit & hardening (delegate, may not edit `src/**`)
@@ -1420,11 +1636,43 @@ requirements written when this wave starts.
 
 - `Caller.panel`, `RoleRow.panel`, `RoleAccess`, `SessionInfo`, `_cms_roles.panel_access`
   (seed adminRole=1, public 0), `AuthSystem.accessFor`, login/me return `{username, role, panel, permissions}`.
-- `AggregateSpec` + `compileAggregate` + `Executor.selectWithAggregates`, list route `?aggregate=count`
-  → `meta.aggregates`, `CmsClient.list` `aggregates?: Array<'count'>`.
+- `AggregateSpec` + `compileAggregate` + `RowsService.selectWithAggregates`, list route
+  `?aggregate=count` → `meta.aggregates`, `CmsClient.list` `aggregates?: Array<'count'>`.
 - `SchemaService.dropIndex` + `DELETE /tables/:table/indexes/:name` (delete on table).
-- `FileService.move` + `POST /files/move` (`FileAccessCtx` gains `op:'move'` + `to?`),
+- `FileService.move` + `POST /files/move` (dispatched as the `files.move` event with input
+  `{ from, to, overwrite? }`),
   conditional `PUT /files/<key>` (`If-None-Match: *`, `If-Match`, 412 `PRECONDITION_FAILED`),
   `includeHidden=1` on file listings (default hides dotfile entries incl. `.keep`).
 - `createAssetHandler` substitutes `__CMS_BASE_PATH_JSON__` in `index.html` with the JSON-escaped
   basePath. Panel build exports `panelAssets` from `@ikan/cms/assets`.
+
+---
+
+## 9. Generalized hooks amendments: see `HOOKS_PLAN.md`
+
+`HOOKS_PLAN.md` is the authoritative design/implementation plan for the breaking event-based hooks
+model (`CmsConfig.hooks?: Hook[]`, exact/domain-wildcard/`*` patterns, `match` +
+`before`/`after`/`error` phases). Implemented contract changes reflected in §4:
+
+- `CallCtx` gains `skipHooks?: boolean` (skips all hook dispatch for a nested service call while
+  RBAC/validation/cache/version updates still run). Hooks call service handles explicitly with
+  `CallCtx`; there is no wrapper or options bag.
+- Hook contexts expose `ctx.caller`/`ctx.request` where available and live handles `ctx.rows`
+  (`RowsService`), `ctx.files` (`FileService`), `ctx.schema` (`SchemaService`). `before` mutates
+  `ctx.input` (trusted, including identity/retarget fields); `after` mutates `ctx.result`; `error`
+  is an observer; `match` is synchronous and evaluated once on a read-only snapshot.
+- `RowsService` is the renamed row service (`createRowsService`, `src/core/rows-service.ts`),
+  replacing the earlier executor naming across source, tests, and docs.
+- Startup uses the `lifecycle.startup` hook event (`before(ctx)` receives `ctx.input =
+  { sql, blob, config, ensureSchema }`); there is no separate startup config field. `migrate()`
+  runs system migration only and never dispatches `lifecycle.startup`.
+- Auth: `auth.login` throws 401 internally on bad credentials (visible to `error` hooks); login
+  `after` hooks mutate `ctx.result.role`/`ctx.result.user`, then a built-in system `after` hook
+  validates the final role. `auth.authenticate` `before` may set `ctx.input.caller` (`Caller |
+  null`) to short-circuit; `after` may replace `ctx.result`. User-creation policy is a
+  `rows.insert` `before` hook matched on `_cms_users`.
+- Files: event-specific `files.read`/`list`/`write`/`delete`/`move` hooks replace the old
+  file-access hook. Batch operations run every item's `before` phase before any mutation, validate
+  final mutated paths, then execute sequentially; RBAC is not re-run after trusted retargeting.
+- Schema: DDL mutation methods take a required `CallCtx`, own RBAC + `schema.*` dispatch, and run
+  final structural validation/rollback before error hooks; `ensureSchema` emits no `schema.*` events.

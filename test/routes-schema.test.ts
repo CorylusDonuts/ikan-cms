@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Caller, RolePermissions, Row, SqlDriver, TableSchema } from '../src/types.ts';
+import type { CallCtx, Caller, RolePermissions, Row, SqlDriver, TableSchema } from '../src/types.ts';
 import { ByteLru } from '../src/core/cache.ts';
 import { createVersionRegistry } from '../src/core/versions.ts';
 import type { VersionRegistry } from '../src/core/versions.ts';
 import { createSchemaService } from '../src/core/schema/service.ts';
 import type { SchemaService } from '../src/core/schema/service.ts';
-import { createExecutor } from '../src/core/execute.ts';
-import type { Executor } from '../src/core/execute.ts';
-import { composeHooks } from '../src/core/hooks.ts';
+import { createRowsService } from '../src/core/rows-service.ts';
+import type { RowsService } from '../src/core/rows-service.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
 import { createSystemHooks, HIDDEN_COLUMNS } from '../src/auth/system-hooks.ts';
 import { createAuthSystem } from '../src/auth/system.ts';
-import { makeDb, fullPermissions } from './helpers/index.ts';
+import { makeDb, fullPermissions, makeCaller } from './helpers/index.ts';
 import { createSchemaRoutes } from '../src/http/routes/schema.ts';
 import type { RequestContext, RouteDef } from '../src/http/router.ts';
 
@@ -19,7 +19,7 @@ type Harness = {
   sql: SqlDriver;
   versions: VersionRegistry;
   schema: SchemaService;
-  executor: Executor;
+  rows: RowsService;
   schemaRoutes: RouteDef[];
 };
 
@@ -28,31 +28,40 @@ async function makeHarness(
 ): Promise<Harness> {
   const sql = makeDb();
   const versions = createVersionRegistry();
-  const schema = createSchemaService({ sql, versions });
-  const hooks = composeHooks(createSystemHooks({ sql, adminRole: 'admin' }), undefined);
-  const executor = createExecutor({
+  const hooks = createHookRegistry({
+    system: createSystemHooks({ sql, adminRole: 'admin' }),
+  });
+  const schema = createSchemaService({ sql, versions, hooks });
+  const rows = createRowsService({
     sql,
     schema,
     versions,
     cache: new ByteLru<Row[]>({ maxBytes: 1024 * 1024, ttlMs: 60_000 }),
     hooks,
   });
-  const auth = createAuthSystem({ sql, versions, adminRole: 'admin' });
+  const auth = createAuthSystem({ sql, versions, adminRole: 'admin', hooks });
+  const adminCtx: CallCtx = { caller: makeCaller('admin', fullPermissions()) };
 
-  await schema.createTable({
-    name: 'posts',
-    columns: [
-      { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
-      { name: 'title', type: 'TEXT' },
-    ],
-  });
-  await schema.createTable({
-    name: 'settings',
-    columns: [
-      { name: 'name', type: 'TEXT', primaryKey: true },
-      { name: 'value', type: 'TEXT' },
-    ],
-  });
+  await schema.createTable(
+    {
+      name: 'posts',
+      columns: [
+        { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
+        { name: 'title', type: 'TEXT' },
+      ],
+    },
+    adminCtx,
+  );
+  await schema.createTable(
+    {
+      name: 'settings',
+      columns: [
+        { name: 'name', type: 'TEXT', primaryKey: true },
+        { name: 'value', type: 'TEXT' },
+      ],
+    },
+    adminCtx,
+  );
   await auth.migrate();
   schema.invalidate();
 
@@ -60,7 +69,7 @@ async function makeHarness(
     routesFor === undefined
       ? createSchemaRoutes({ schema, hiddenColumns: HIDDEN_COLUMNS })
       : routesFor(schema);
-  return { sql, versions, schema, executor, schemaRoutes };
+  return { sql, versions, schema, rows, schemaRoutes };
 }
 
 function anonCaller(): Caller {

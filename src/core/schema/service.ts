@@ -1,14 +1,20 @@
-// Schema introspection cache and DDL service. See PLAN.md §4.5.
+// Schema introspection cache and DDL service. See HOOKS_PLAN.md §3.4 and §4.2.
 
 import { HttpError } from '../../errors.ts';
 import type {
+  Action,
+  CallCtx,
   ColumnSpec,
+  HookEventInput,
   IndexSpec,
   SchemaCacheConfig,
   SqlDriver,
   TableSchema,
   TableSpec,
 } from '../../types.ts';
+import { canTable, denied } from '../permissions.ts';
+import { runHookEvent } from '../hooks.ts';
+import type { HookRegistry } from '../hooks.ts';
 import { ByteLru } from '../cache.ts';
 import type { VersionRegistry } from '../versions.ts';
 import {
@@ -29,12 +35,12 @@ export type SchemaService = {
   listAllSchemas(opts?: { includeSystem?: boolean }): Promise<TableSchema[]>;
   invalidate(table?: string): void;
   ensureSchema(specs: TableSpec[]): Promise<void>;
-  createTable(spec: TableSpec): Promise<TableSchema>;
-  dropTable(name: string): Promise<void>;
-  addColumn(table: string, col: ColumnSpec): Promise<TableSchema>;
-  dropColumn(table: string, col: string): Promise<TableSchema>;
-  createIndex(table: string, index: IndexSpec): Promise<TableSchema>;
-  dropIndex(table: string, name: string): Promise<TableSchema>;
+  createTable(spec: TableSpec, ctx: CallCtx): Promise<TableSchema>;
+  dropTable(name: string, ctx: CallCtx): Promise<void>;
+  addColumn(table: string, col: ColumnSpec, ctx: CallCtx): Promise<TableSchema>;
+  dropColumn(table: string, col: string, ctx: CallCtx): Promise<TableSchema>;
+  createIndex(table: string, index: IndexSpec, ctx: CallCtx): Promise<TableSchema>;
+  dropIndex(table: string, name: string, ctx: CallCtx): Promise<TableSchema>;
 };
 
 function sameColumnSet(a: string[], b: string[]): boolean {
@@ -181,8 +187,10 @@ export function createSchemaService(deps: {
   sql: SqlDriver;
   versions: VersionRegistry;
   cache?: SchemaCacheConfig;
+  hooks?: HookRegistry;
 }): SchemaService {
   const { sql, versions } = deps;
+  const hooks = deps.hooks;
   const maxBytes = deps.cache?.maxBytes ?? 2 * 1024 * 1024;
   const ttlMs = deps.cache?.ttlMs ?? 60_000;
 
@@ -288,139 +296,251 @@ export function createSchemaService(deps: {
     cache.delete(schemaKey(table));
   }
 
-  async function createTable(spec: TableSpec): Promise<TableSchema> {
-    const normalized = normalizeTableSpec(spec, { allowSystem: false });
-    const existing = await sql.introspectTable(normalized.name);
-    if (existing !== null) {
-      throw conflict(`table already exists: ${normalized.name}`);
-    }
-    const indexes = normalized.indexes ?? [];
-    if (indexes.length > 0) {
-      const existingIndexNames = await fetchIndexNames(sql);
-      for (const idx of indexes) {
-        if (existingIndexNames.has(idx.name!.toLowerCase())) {
-          throw conflict(`index name already exists: ${idx.name}`);
-        }
-      }
-    }
-    try {
-      await execDdl(buildCreateTable(normalized));
-      for (const idx of indexes) {
-        await execDdl(buildCreateIndex(normalized.name, idx));
-      }
-    } catch (err) {
-      try {
-        await sql.exec(buildDropTable(normalized.name));
-      } catch {
-        // best-effort cleanup; ignore cleanup errors
-      }
-      afterDdl(normalized.name, true);
-      if (err instanceof HttpError) throw err;
-      const message = err instanceof Error ? err.message : String(err);
-      throw validation(message);
-    }
-    afterDdl(normalized.name, true);
-    return getTable(normalized.name);
-  }
-
-  async function dropTable(name: string): Promise<void> {
-    validateIdent(name, { allowSystem: false });
-    const existing = await sql.introspectTable(name);
-    if (existing === null) throw notFound(`table not found: ${name}`);
-    await execDdl(buildDropTable(existing.name));
-    afterDdl(existing.name, true);
-  }
-
-  async function addColumn(table: string, col: ColumnSpec): Promise<TableSchema> {
-    const normalized = normalizeTableSpec(
-      { name: table, columns: [col] },
-      { allowSystem: false },
-    );
-    const normalizedCol = normalized.columns[0]!;
-    const current = await sql.introspectTable(table);
-    if (current === null) throw notFound(`table not found: ${table}`);
-    if (
-      current.columns.some((c) => c.name.toLowerCase() === normalizedCol.name.toLowerCase())
-    ) {
-      throw conflict(`column already exists: ${table}.${normalizedCol.name}`);
-    }
-    await execDdl(buildAddColumn(current.name, normalizedCol));
-    afterDdl(current.name, false);
-    return getTable(current.name);
-  }
-
-  async function dropColumn(table: string, col: string): Promise<TableSchema> {
-    validateIdent(table, { allowSystem: false });
-    validateIdent(col, { allowSystem: false });
-    const current = await sql.introspectTable(table);
-    if (current === null) throw notFound(`table not found: ${table}`);
-    const found =
-      current.columns.find((c) => c.name === col) ??
-      current.columns.find((c) => c.name.toLowerCase() === col.toLowerCase());
-    if (found === undefined) throw notFound(`column not found: ${table}.${col}`);
-    await execDdl(buildDropColumn(current.name, found.name));
-    afterDdl(current.name, false);
-    return getTable(current.name);
-  }
-
-  async function createIndex(table: string, index: IndexSpec): Promise<TableSchema> {
-    validateIdent(table, { allowSystem: false });
-    if (index === null || typeof index !== 'object') throw validation('invalid index spec');
-    if (!Array.isArray(index.columns) || index.columns.length === 0) {
-      throw validation(`index on ${table} must have at least one column`);
-    }
-    const columns = index.columns.map((col) => {
-      validateIdent(col, { allowSystem: false });
-      return col;
-    });
-    let name: string;
-    if (index.name !== undefined) {
-      validateIdent(index.name, { allowSystem: false });
-      name = index.name;
-    } else {
-      name = defaultIndexName(table, { columns });
-      validateIdent(name, { allowSystem: false });
-    }
-    const unique = index.unique === true;
-
-    const current = await sql.introspectTable(table);
-    if (current === null) throw notFound(`table not found: ${table}`);
-    if (
-      current.indexes.some(
-        (i) => !i.partial && i.unique === unique && sameColumnSet(i.columns, columns),
-      )
-    ) {
-      throw conflict(`equivalent index already exists on ${table}`);
-    }
-    if (await indexNameExists(sql, name)) {
-      throw conflict(`index name already exists: ${name}`);
-    }
-
-    await execDdl(buildCreateIndex(current.name, { name, columns, unique }));
-    afterDdl(current.name, false);
-    return getTable(current.name);
-  }
-
-  async function dropIndex(table: string, name: string): Promise<TableSchema> {
-    validateIdent(table, { allowSystem: false });
-    validateIdent(name, { allowSystem: false });
+  function requireDdlPermission(ctx: CallCtx, table: unknown, action: Action): void {
+    if (typeof table !== 'string') throw validation('invalid identifier: ' + JSON.stringify(table));
+    validateIdent(table, { allowSystem: true });
     if (isSystemTable(table)) {
-      throw validation(`system tables cannot be modified: ${table}`);
+      throw validation('system tables cannot be modified');
     }
-    if (isSystemTable(name)) {
-      throw validation(`internal index cannot be dropped: ${name}`);
+    if (!canTable(ctx.caller.permissions, table, action)) {
+      throw denied(ctx.caller);
     }
-    const current = await sql.introspectTable(table);
-    if (current === null) throw notFound(`table not found: ${table}`);
-    const found =
-      current.indexes.find((idx) => idx.name === name) ??
-      current.indexes.find((idx) => idx.name.toLowerCase() === name.toLowerCase());
-    if (found === undefined) {
-      throw notFound(`index not found: ${table}.${name}`);
+  }
+
+  function ddlBase(ctx: CallCtx) {
+    return {
+      caller: ctx.caller,
+      ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+    };
+  }
+
+  async function createTable(spec: TableSpec, ctx: CallCtx): Promise<TableSchema> {
+    if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) {
+      throw validation('invalid table spec');
     }
-    await execDdl(`DROP INDEX ${sql.dialect.quote(found.name)}`);
-    afterDdl(current.name, false);
-    return getTable(current.name);
+    if (typeof spec.name !== 'string' || spec.name === '') {
+      throw validation('name must be a non-empty string');
+    }
+    requireDdlPermission(ctx, spec.name, 'write');
+    const input: HookEventInput<'schema.createTable'> = { spec };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.createTable',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        const normalized = normalizeTableSpec(finalInput.spec, { allowSystem: false });
+        const existing = await sql.introspectTable(normalized.name);
+        if (existing !== null) {
+          throw conflict(`table already exists: ${normalized.name}`);
+        }
+        const indexes = normalized.indexes ?? [];
+        if (indexes.length > 0) {
+          const existingIndexNames = await fetchIndexNames(sql);
+          for (const idx of indexes) {
+            if (existingIndexNames.has(idx.name!.toLowerCase())) {
+              throw conflict(`index name already exists: ${idx.name}`);
+            }
+          }
+        }
+        try {
+          await execDdl(buildCreateTable(normalized));
+          for (const idx of indexes) {
+            await execDdl(buildCreateIndex(normalized.name, idx));
+          }
+        } catch (err) {
+          try {
+            await sql.exec(buildDropTable(normalized.name));
+          } catch {
+            // best-effort cleanup; ignore cleanup errors
+          }
+          afterDdl(normalized.name, true);
+          throw err;
+        }
+        afterDdl(normalized.name, true);
+        return structuredClone(await getTable(normalized.name));
+      },
+    );
+  }
+
+  async function dropTable(name: string, ctx: CallCtx): Promise<void> {
+    requireDdlPermission(ctx, name, 'delete');
+    const input: HookEventInput<'schema.dropTable'> = { table: name };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.dropTable',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        validateIdent(finalInput.table, { allowSystem: false });
+        const existing = await sql.introspectTable(finalInput.table);
+        if (existing === null) throw notFound(`table not found: ${finalInput.table}`);
+        await execDdl(buildDropTable(existing.name));
+        afterDdl(existing.name, true);
+      },
+    );
+  }
+
+  async function addColumn(
+    table: string,
+    col: ColumnSpec,
+    ctx: CallCtx,
+  ): Promise<TableSchema> {
+    requireDdlPermission(ctx, table, 'write');
+    const input: HookEventInput<'schema.addColumn'> = { table, column: col };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.addColumn',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        const normalized = normalizeTableSpec(
+          { name: finalInput.table, columns: [finalInput.column] },
+          { allowSystem: false },
+        );
+        const normalizedCol = normalized.columns[0]!;
+        const current = await sql.introspectTable(finalInput.table);
+        if (current === null) throw notFound(`table not found: ${finalInput.table}`);
+        if (
+          current.columns.some(
+            (c) => c.name.toLowerCase() === normalizedCol.name.toLowerCase(),
+          )
+        ) {
+          throw conflict(`column already exists: ${finalInput.table}.${normalizedCol.name}`);
+        }
+        await execDdl(buildAddColumn(current.name, normalizedCol));
+        afterDdl(current.name, false);
+        return structuredClone(await getTable(current.name));
+      },
+    );
+  }
+
+  async function dropColumn(
+    table: string,
+    col: string,
+    ctx: CallCtx,
+  ): Promise<TableSchema> {
+    requireDdlPermission(ctx, table, 'delete');
+    const input: HookEventInput<'schema.dropColumn'> = { table, column: col };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.dropColumn',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        validateIdent(finalInput.table, { allowSystem: false });
+        validateIdent(finalInput.column, { allowSystem: false });
+        const current = await sql.introspectTable(finalInput.table);
+        if (current === null) throw notFound(`table not found: ${finalInput.table}`);
+        const found =
+          current.columns.find((c) => c.name === finalInput.column) ??
+          current.columns.find((c) => c.name.toLowerCase() === finalInput.column.toLowerCase());
+        if (found === undefined) {
+          throw notFound(`column not found: ${finalInput.table}.${finalInput.column}`);
+        }
+        await execDdl(buildDropColumn(current.name, found.name));
+        afterDdl(current.name, false);
+        return structuredClone(await getTable(current.name));
+      },
+    );
+  }
+
+  async function createIndex(
+    table: string,
+    index: IndexSpec,
+    ctx: CallCtx,
+  ): Promise<TableSchema> {
+    requireDdlPermission(ctx, table, 'write');
+    const input: HookEventInput<'schema.createIndex'> = { table, index };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.createIndex',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        validateIdent(finalInput.table, { allowSystem: false });
+        if (finalInput.index === null || typeof finalInput.index !== 'object') {
+          throw validation('invalid index spec');
+        }
+        if (!Array.isArray(finalInput.index.columns) || finalInput.index.columns.length === 0) {
+          throw validation(`index on ${finalInput.table} must have at least one column`);
+        }
+        const columns = finalInput.index.columns.map((col) => {
+          validateIdent(col, { allowSystem: false });
+          return col;
+        });
+        let name: string;
+        if (finalInput.index.name !== undefined) {
+          validateIdent(finalInput.index.name, { allowSystem: false });
+          name = finalInput.index.name;
+        } else {
+          name = defaultIndexName(finalInput.table, { columns });
+          validateIdent(name, { allowSystem: false });
+        }
+        const unique = finalInput.index.unique === true;
+
+        const current = await sql.introspectTable(finalInput.table);
+        if (current === null) throw notFound(`table not found: ${finalInput.table}`);
+        if (
+          current.indexes.some(
+            (i) => !i.partial && i.unique === unique && sameColumnSet(i.columns, columns),
+          )
+        ) {
+          throw conflict(`equivalent index already exists on ${finalInput.table}`);
+        }
+        if (await indexNameExists(sql, name)) {
+          throw conflict(`index name already exists: ${name}`);
+        }
+
+        await execDdl(buildCreateIndex(current.name, { name, columns, unique }));
+        afterDdl(current.name, false);
+        return structuredClone(await getTable(current.name));
+      },
+    );
+  }
+
+  async function dropIndex(
+    table: string,
+    name: string,
+    ctx: CallCtx,
+  ): Promise<TableSchema> {
+    requireDdlPermission(ctx, table, 'delete');
+    const input: HookEventInput<'schema.dropIndex'> = { table, index: name };
+    return runHookEvent(
+      hooks,
+      ctx.skipHooks,
+      'schema.dropIndex',
+      ddlBase(ctx),
+      input,
+      async (finalInput) => {
+        validateIdent(finalInput.table, { allowSystem: false });
+        validateIdent(finalInput.index, { allowSystem: false });
+        if (isSystemTable(finalInput.table)) {
+          throw validation(`system tables cannot be modified: ${finalInput.table}`);
+        }
+        if (isSystemTable(finalInput.index)) {
+          throw validation(`internal index cannot be dropped: ${finalInput.index}`);
+        }
+        const current = await sql.introspectTable(finalInput.table);
+        if (current === null) throw notFound(`table not found: ${finalInput.table}`);
+        const found =
+          current.indexes.find((idx) => idx.name === finalInput.index) ??
+          current.indexes.find(
+            (idx) => idx.name.toLowerCase() === finalInput.index.toLowerCase(),
+          );
+        if (found === undefined) {
+          throw notFound(`index not found: ${finalInput.table}.${finalInput.index}`);
+        }
+        await execDdl(`DROP INDEX ${sql.dialect.quote(found.name)}`);
+        afterDdl(current.name, false);
+        return structuredClone(await getTable(current.name));
+      },
+    );
   }
 
   async function ensureSchemaMethod(specs: TableSpec[]): Promise<void> {

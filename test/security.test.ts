@@ -12,7 +12,7 @@ import type {
   Cms,
   CmsConfig,
   FilterExpr,
-  Hooks,
+  Hook,
   RolePermissions,
   Row,
   TableSpec,
@@ -1399,7 +1399,7 @@ test('DELETE guards: admin role, public role, and roles referenced by users', as
   );
 });
 
-test('DELETE last admin user is allowed (recovery via onStartup/hashPassword); non-admin delete works', async () => {
+test('DELETE last admin user is allowed (recovery via lifecycle.startup/hashPassword); non-admin delete works', async () => {
   const { cms, env } = makeRootCms();
   await cms.migrate(env);
 
@@ -1716,22 +1716,25 @@ test('a session cookie from user A cannot be forged into user B / admin', async 
 // ============================================================================
 
 test('caller-dependent beforeQuery filter is not shared across cached callers', async () => {
-  const hooks: Hooks = {
-    beforeQuery(ctx) {
-      const query = ctx.query;
-      if (ctx.action !== 'select' || ctx.table !== 'posts' || query === null) return;
-      const owner: FilterExpr = {
-        kind: 'cmp',
-        column: 'author',
-        op: '==',
-        value: ctx.caller.username,
-      };
-      query.filter =
-        query.filter === null
-          ? owner
-          : { kind: 'and', left: query.filter, right: owner };
+  const hooks: Hook[] = [
+    {
+      event: 'rows.select',
+      before(ctx) {
+        if (ctx.input.table !== 'posts') return;
+        const query = ctx.input.query;
+        const owner: FilterExpr = {
+          kind: 'cmp',
+          column: 'author',
+          op: '==',
+          value: ctx.caller.username,
+        };
+        query.filter =
+          query.filter === null
+            ? owner
+            : { kind: 'and', left: query.filter, right: owner };
+      },
     },
-  };
+  ];
   const { cms, env } = makeCms({ hooks });
   await createPosts(cms, env);
   await seedPost(cms, env, { title: 'alice-post', author: 'alice' });
@@ -1904,15 +1907,18 @@ test('permissions cache is invalidated immediately after a role edit', async () 
 
 test('afterRead hook mutation does not corrupt cached rows for the next caller', async () => {
   let calls = 0;
-  const hooks: Hooks = {
-    afterRead(ctx) {
-      if (ctx.table !== 'posts') return;
-      calls++;
-      if (calls === 1) {
-        for (const row of ctx.rows) row.title = 'MUTATED';
-      }
+  const hooks: Hook[] = [
+    {
+      event: 'rows.select',
+      after(ctx) {
+        if (ctx.input.table !== 'posts') return;
+        calls++;
+        if (calls === 1) {
+          for (const row of ctx.result) row.title = 'MUTATED';
+        }
+      },
     },
-  };
+  ];
   const { cms, env } = makeCms({ hooks });
   await createPosts(cms, env);
   await seedPost(cms, env, { title: 'original' });
@@ -2709,13 +2715,16 @@ test('bare /files considers wildcard routes for Allow and non-GET methods', asyn
 });
 
 test('non-HttpError from a hook returns 500 INTERNAL with exact message and no leaks', async () => {
-  const hooks: Hooks = {
-    beforeQuery(ctx) {
-      if (ctx.table === 'posts' && ctx.action === 'select') {
-        throw new Error('boom SELECT password_hash FROM _cms_users at secret.ts:42');
-      }
+  const hooks: Hook[] = [
+    {
+      event: 'rows.select',
+      before(ctx) {
+        if (ctx.input.table === 'posts') {
+          throw new Error('boom SELECT password_hash FROM _cms_users at secret.ts:42');
+        }
+      },
     },
-  };
+  ];
   const { cms, env } = makeCms({ hooks });
   await createPosts(cms, env);
   await seedPost(cms, env, { title: 'one' });
@@ -3621,22 +3630,28 @@ test('sqlite_* internal tables are 404 through /items and rejected by DDL; DDL s
 
 test('authenticate hook errors resolve fetch with JSON envelopes; HEAD error responses are bodyless', async () => {
   const blocked = makeCms({
-    hooks: {
-      authenticate() {
-        throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
+    hooks: [
+      {
+        event: 'auth.authenticate',
+        before() {
+          throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
+        },
       },
-    },
+    ],
   });
   const r403 = await request(blocked.cms, blocked.env, 'GET', '/admin/api/items/posts');
   const b403 = await expectError(r403, 403, 'FORBIDDEN');
   assert.equal(b403.error.message, 'blocked by hook');
 
   const plain = makeCms({
-    hooks: {
-      authenticate() {
-        throw new Error('boom secret detail');
+    hooks: [
+      {
+        event: 'auth.authenticate',
+        before() {
+          throw new Error('boom secret detail');
+        },
       },
-    },
+    ],
   });
   const r500 = await request(plain.cms, plain.env, 'GET', '/admin/api/items/posts');
   const b500 = await expectError(r500, 500, 'INTERNAL');
@@ -3886,15 +3901,19 @@ test('global index-name collisions return 409 in createTable/createIndex/ensureS
   const startupConfig = makeTestConfig({
     sql: config.sql,
     blob: config.blob,
-    onStartup: [
-      async (ctx) => {
-        await ctx.ensureSchema([
-          {
-            name: 't3',
-            columns,
-            indexes: [{ name: 'shared_idx', columns: ['a'] }],
-          },
-        ]);
+    hooks: [
+      {
+        event: 'lifecycle.startup',
+        async before(ctx) {
+          const { ensureSchema } = ctx.input;
+          await ensureSchema([
+            {
+              name: 't3',
+              columns,
+              indexes: [{ name: 'shared_idx', columns: ['a'] }],
+            },
+          ]);
+        },
       },
     ],
   });
@@ -3991,12 +4010,16 @@ test('ensureSchema duplicate table specs 400; partial unique index does not sati
     { name: 'a', type: 'TEXT' },
   ];
   const dupConfig = makeTestConfig({
-    onStartup: [
-      async (ctx) => {
-        await ctx.ensureSchema([
-          { name: 'dup', columns },
-          { name: 'DUP', columns },
-        ]);
+    hooks: [
+      {
+        event: 'lifecycle.startup',
+        async before(ctx) {
+          const { ensureSchema } = ctx.input;
+          await ensureSchema([
+            { name: 'dup', columns },
+            { name: 'DUP', columns },
+          ]);
+        },
       },
     ],
   });
@@ -4008,27 +4031,31 @@ test('ensureSchema duplicate table specs 400; partial unique index does not sati
   );
 
   const partialConfig = makeTestConfig({
-    onStartup: [
-      async (ctx) => {
-        await ctx.sql.exec(
-          'CREATE TABLE entitlements (id INTEGER PRIMARY KEY, code TEXT, active INTEGER NOT NULL DEFAULT 1)',
-        );
-        await ctx.sql.exec(
-          'CREATE UNIQUE INDEX entitlements_code_partial ON entitlements(code) WHERE active = 1',
-        );
-        await ctx.ensureSchema([
-          {
-            name: 'entitlements',
-            columns: [
-              { name: 'id', type: 'INTEGER', primaryKey: true },
-              { name: 'code', type: 'TEXT' },
-              { name: 'active', type: 'INTEGER', notNull: true, default: 1 },
-            ],
-            indexes: [
-              { name: 'entitlements_code_full', columns: ['code'], unique: true },
-            ],
-          },
-        ]);
+    hooks: [
+      {
+        event: 'lifecycle.startup',
+        async before(ctx) {
+          const { sql, ensureSchema } = ctx.input;
+          await sql.exec(
+            'CREATE TABLE entitlements (id INTEGER PRIMARY KEY, code TEXT, active INTEGER NOT NULL DEFAULT 1)',
+          );
+          await sql.exec(
+            'CREATE UNIQUE INDEX entitlements_code_partial ON entitlements(code) WHERE active = 1',
+          );
+          await ensureSchema([
+            {
+              name: 'entitlements',
+              columns: [
+                { name: 'id', type: 'INTEGER', primaryKey: true },
+                { name: 'code', type: 'TEXT' },
+                { name: 'active', type: 'INTEGER', notNull: true, default: 1 },
+              ],
+              indexes: [
+                { name: 'entitlements_code_full', columns: ['code'], unique: true },
+              ],
+            },
+          ]);
+        },
       },
     ],
   });
@@ -4635,7 +4662,7 @@ test('items routes check authentication/authorization before table lookup, valid
   );
 });
 
-test('onStartup default-admin recovery via ctx.sql and exported hashPassword works after deleting the last admin', async () => {
+test('lifecycle.startup default-admin recovery via ctx.input.sql and exported hashPassword works after deleting the last admin', async () => {
   const { cms, env, config } = makeRootCms();
   await cms.migrate(env);
 
@@ -4657,13 +4684,17 @@ test('onStartup default-admin recovery via ctx.sql and exported hashPassword wor
     makeTestConfig({
       sql: config.sql,
       blob: config.blob,
-      onStartup: [
-        async (ctx) => {
-          const passwordHash = await hashPassword(recoveryPassword);
-          await ctx.sql.run(
-            'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = excluded.role',
-            ['root', null, 'admin', passwordHash],
-          );
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          async before(ctx) {
+            const { sql } = ctx.input;
+            const passwordHash = await hashPassword(recoveryPassword);
+            await sql.run(
+              'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, ?, ?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = excluded.role',
+              ['root', null, 'admin', passwordHash],
+            );
+          },
         },
       ],
     }),
@@ -4688,19 +4719,23 @@ test('onStartup default-admin recovery via ctx.sql and exported hashPassword wor
   assert.deepEqual(await jsonOf(me), { data: adminSnapshot });
   assert.equal((await login(cms2, env, 'root', ROOT.password)).res.status, 401);
 
-  // Replacing an existing admin's credentials via onStartup also works.
+  // Replacing an existing admin's credentials via lifecycle.startup also works.
   const rotatedPassword = 'rotated-pass-456';
   const cms3 = createCms(
     makeTestConfig({
       sql: config.sql,
       blob: config.blob,
-      onStartup: [
-        async (ctx) => {
-          const passwordHash = await hashPassword(rotatedPassword);
-          await ctx.sql.run(
-            'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, NULL, ?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = excluded.role',
-            ['root', 'admin', passwordHash],
-          );
+      hooks: [
+        {
+          event: 'lifecycle.startup',
+          async before(ctx) {
+            const { sql } = ctx.input;
+            const passwordHash = await hashPassword(rotatedPassword);
+            await sql.run(
+              'INSERT INTO _cms_users (username, email, role, password_hash) VALUES (?, NULL, ?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash, role = excluded.role',
+              ['root', 'admin', passwordHash],
+            );
+          },
         },
       ],
     }),
@@ -5001,7 +5036,7 @@ test('panel_access: deleted or missing role cookies resolve panel=false and empt
   });
 });
 
-test('aggregates: count respects filter/offset, validates input, scopes via beforeQuery, invalidates on write, and system tables leak no hashes', async () => {
+test('aggregates: count respects filter/offset, validates input, scopes via rows.select hooks, invalidates on write, and system tables leak no hashes', async () => {
   const { cms, env } = makeCms();
   await createPosts(cms, env);
   const first = await seedPost(cms, env, { title: 'a1', author: 'alice' });
@@ -5175,25 +5210,26 @@ test('aggregates: count respects filter/offset, validates input, scopes via befo
   const usersAgg = JSON.parse(usersAggText) as Json;
   assert.equal(usersAgg.meta.aggregates.count, 1);
 
-  // Caller-dependent beforeQuery hook scopes rows and count consistently.
-  const hooks: Hooks = {
-    beforeQuery(ctx) {
-      const query = ctx.query;
-      if (ctx.action !== 'select' || ctx.table.toLowerCase() !== 'posts' || query === null) {
-        return;
-      }
-      const owner: FilterExpr = {
-        kind: 'cmp',
-        column: 'author',
-        op: '==',
-        value: ctx.caller.username,
-      };
-      query.filter =
-        query.filter === null
-          ? owner
-          : { kind: 'and', left: query.filter, right: owner };
+  // Caller-dependent rows.select hook scopes rows and count consistently.
+  const hooks: Hook[] = [
+    {
+      event: 'rows.select',
+      before(ctx) {
+        if (ctx.input.table.toLowerCase() !== 'posts') return;
+        const query = ctx.input.query;
+        const owner: FilterExpr = {
+          kind: 'cmp',
+          column: 'author',
+          op: '==',
+          value: ctx.caller.username,
+        };
+        query.filter =
+          query.filter === null
+            ? owner
+            : { kind: 'and', left: query.filter, right: owner };
+      },
     },
-  };
+  ];
   const scoped = makeCms({ hooks });
   await createPosts(scoped.cms, scoped.env);
   await seedPost(scoped.cms, scoped.env, { title: 'a1', author: 'alice' });
@@ -5576,16 +5612,23 @@ test('files move: permission matrix, cross-prefix isolation, metadata/content pr
     404,
   );
 
-  // onFileAccess op 'move' is invoked once with from/to; denial prevents the change.
-  const hookCalls: Array<{ op: string; key?: string; to?: string; caller: Caller }> = [];
+  // files.move hook is invoked once with from/to; denial prevents the change.
+  const hookCalls: Array<{ event: string; from?: string; to?: string; caller: Caller }> = [];
   let denyMove = false;
-  const hooks: Hooks = {
-    onFileAccess(ctx) {
-      if (ctx.op !== 'move') return;
-      hookCalls.push({ op: ctx.op, key: ctx.key, to: ctx.to, caller: ctx.caller });
-      if (denyMove) throw new HttpError(403, 'FORBIDDEN', 'move denied by hook');
+  const hooks: Hook[] = [
+    {
+      event: 'files.move',
+      before(ctx) {
+        hookCalls.push({
+          event: ctx.event,
+          from: ctx.input.from,
+          to: ctx.input.to,
+          caller: ctx.caller,
+        });
+        if (denyMove) throw new HttpError(403, 'FORBIDDEN', 'move denied by hook');
+      },
     },
-  };
+  ];
   const hooked = makeCms({ hooks });
   const hookedPut = (key: string, body: string) =>
     request(hooked.cms, hooked.env, 'PUT', `/admin/api/files/${key}`, {
@@ -5604,8 +5647,8 @@ test('files move: permission matrix, cross-prefix isolation, metadata/content pr
     'FORBIDDEN',
   );
   assert.equal(hookCalls.length, 1);
-  assert.equal(hookCalls[0]!.op, 'move');
-  assert.equal(hookCalls[0]!.key, 'h/src.txt');
+  assert.equal(hookCalls[0]!.event, 'files.move');
+  assert.equal(hookCalls[0]!.from, 'h/src.txt');
   assert.equal(hookCalls[0]!.to, 'h/dst.txt');
   assert.equal(hookCalls[0]!.caller, ADMIN_CALLER);
   assert.equal(
@@ -5628,7 +5671,8 @@ test('files move: permission matrix, cross-prefix isolation, metadata/content pr
   });
   assert.equal(allowedByHook.status, 200);
   assert.equal(hookCalls.length, 2);
-  assert.equal(hookCalls[1]!.key, 'h/src.txt');
+  assert.equal(hookCalls[1]!.event, 'files.move');
+  assert.equal(hookCalls[1]!.from, 'h/src.txt');
   assert.equal(hookCalls[1]!.to, 'h/dst.txt');
   const hookDest = await request(hooked.cms, hooked.env, 'GET', '/admin/api/files/h/dst.txt', {
     caller: ADMIN_CALLER,
@@ -6197,13 +6241,13 @@ test('folder delete RBAC: keys batch all-or-nothing, prefix nested deny aborts a
   assert.ok(await base.head('other/c.txt'));
 });
 
-test('folder move hooks preflight: op move key/to for every object before any write/delete; HttpError/Error denial aborts all', async () => {
+test('folder move hooks preflight: files.move from/to for every object before any write/delete; HttpError/Error denial aborts all', async () => {
   const base = createMemoryBlob();
   await base.put('h/src/a.txt', FILE_ENC.encode('a'));
   await base.put('h/src/b.txt', FILE_ENC.encode('b'));
   await base.put('h/src/.keep', FILE_ENC.encode(''));
   const events: string[] = [];
-  const hookCtxs: Array<{ op: string; key?: string; to?: string }> = [];
+  const hookCtxs: Array<{ event: string; from: string; to: string }> = [];
   const blob: BlobStore = {
     ...base,
     async put(key, body, meta) {
@@ -6217,17 +6261,20 @@ test('folder move hooks preflight: op move key/to for every object before any wr
   };
   let denyKey: string | null = null;
   let denyKind: 'http' | 'error' = 'http';
-  const hooks: Hooks = {
-    onFileAccess(ctx) {
-      if (ctx.op !== 'move') return;
-      hookCtxs.push({ op: ctx.op, key: ctx.key, to: ctx.to });
-      events.push(`hook:${ctx.key}->${ctx.to}`);
-      if (denyKey !== null && ctx.key === denyKey) {
-        if (denyKind === 'http') throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
-        throw new Error('hook boom');
-      }
+  const hooks: Hook[] = [
+    {
+      event: 'files.move',
+      before(ctx) {
+        const { from, to } = ctx.input;
+        hookCtxs.push({ event: ctx.event, from, to });
+        events.push(`hook:${from}->${to}`);
+        if (denyKey !== null && from === denyKey) {
+          if (denyKind === 'http') throw new HttpError(403, 'FORBIDDEN', 'blocked by hook');
+          throw new Error('hook boom');
+        }
+      },
     },
-  };
+  ];
   const { cms, env } = makeCms({ blob, hooks });
   await cms.migrate(env);
   const move = (body: unknown) =>
@@ -6248,11 +6295,11 @@ test('folder move hooks preflight: op move key/to for every object before any wr
   assert.equal(firstMutation, expectedHooks.length);
   assert.ok(events.slice(0, firstMutation).every((event) => event.startsWith('hook:')));
   assert.deepEqual(
-    hookCtxs.map((ctx) => [ctx.op, ctx.key, ctx.to]),
+    hookCtxs.map((ctx) => [ctx.event, ctx.from, ctx.to]),
     [
-      ['move', 'h/src/.keep', 'h/dest/.keep'],
-      ['move', 'h/src/a.txt', 'h/dest/a.txt'],
-      ['move', 'h/src/b.txt', 'h/dest/b.txt'],
+      ['files.move', 'h/src/.keep', 'h/dest/.keep'],
+      ['files.move', 'h/src/a.txt', 'h/dest/a.txt'],
+      ['files.move', 'h/src/b.txt', 'h/dest/b.txt'],
     ],
   );
   for (const key of ['h/src/.keep', 'h/src/a.txt', 'h/src/b.txt']) {
@@ -6309,13 +6356,15 @@ test('folder delete hooks preflight: per-key delete hooks before any delete; den
       return base.delete(key);
     },
   };
-  const hooks: Hooks = {
-    onFileAccess(ctx) {
-      if (ctx.op !== 'delete') return;
-      events.push(`hook:${ctx.key}`);
-      if (ctx.key === denyKey) throw new HttpError(403, 'FORBIDDEN', 'no delete');
+  const hooks: Hook[] = [
+    {
+      event: 'files.delete',
+      before(ctx) {
+        events.push(`hook:${ctx.input.key}`);
+        if (ctx.input.key === denyKey) throw new HttpError(403, 'FORBIDDEN', 'no delete');
+      },
     },
-  };
+  ];
   const { cms, env } = makeCms({ blob, hooks });
   await cms.migrate(env);
   const del = (body: unknown) =>
@@ -6781,7 +6830,7 @@ test('partial failures: move put throw/delete-false and deletePrefix partial fal
   assert.ok(await base2.head('pd/other/x.txt'));
 });
 
-test('cursor injection cannot escape move/delete prefix scoping; weird stored keys stay under toPrefix and RBAC checks target', async () => {
+test('cursor injection cannot escape move/delete prefix scoping; malformed stored keys fail final validation after RBAC checks target', async () => {
   const base = createMemoryBlob();
   await base.put('other/secret.txt', FILE_ENC.encode('secret'));
   const { blob } = makeSpyBlob(base);
@@ -6839,9 +6888,11 @@ test('cursor injection cannot escape move/delete prefix scoping; weird stored ke
     assert.equal(await blobText(base, 'other/secret.txt'), 'secret');
   }
 
-  // Raw blob keys containing traversal-like segments are treated literally by
-  // bytes/string math: dest is always toPrefix + suffix, and RBAC checks the
-  // computed target key (including a nested deny over that literal target).
+  // Raw blob keys containing traversal-like segments are still used for
+  // bytes/string destination math and RBAC checks the computed target key
+  // (including a nested deny over that literal target). After hooks, final
+  // paths are structurally validated, so a malformed stored key aborts the
+  // batch with 400 VALIDATION before any mutation.
   const rawBase = createMemoryBlob();
   await rawBase.put('w/src/weird/../evil.txt', FILE_ENC.encode('evil'));
   await rawBase.put('w/src/ok.txt', FILE_ENC.encode('ok'));
@@ -6874,24 +6925,18 @@ test('cursor injection cannot escape move/delete prefix scoping; weird stored ke
   assert.ok(await rawBase.head('w/src/ok.txt'));
   assert.equal(await rawBase.head('w/dest/weird/../evil.txt'), null);
 
+  rawCalls.length = 0;
   const rawMoveRes = await request(rawCms, rawEnv, 'POST', '/admin/api/files/move', {
     caller: ADMIN_CALLER,
     body: { from: 'w/src/', to: 'w/dest/' },
   });
-  assert.equal(rawMoveRes.status, 200);
-  const rawData = (await jsonOf(rawMoveRes)).data as Json;
-  assert.deepEqual(rawData.failed, []);
-  assert.deepEqual(
-    (rawData.moved as Json[]).map((entry) => [entry.from, entry.to]),
-    [
-      ['w/src/ok.txt', 'w/dest/ok.txt'],
-      ['w/src/weird/../evil.txt', 'w/dest/weird/../evil.txt'],
-    ],
-  );
-  assert.equal(await blobText(rawBase, 'w/dest/weird/../evil.txt'), 'evil');
+  await expectError(rawMoveRes, 400, 'VALIDATION');
+  assert.deepEqual(mutationCalls(rawCalls), []);
+  assert.equal(await blobText(rawBase, 'w/src/weird/../evil.txt'), 'evil');
+  assert.equal(await blobText(rawBase, 'w/src/ok.txt'), 'ok');
+  assert.equal(await rawBase.head('w/dest/weird/../evil.txt'), null);
   assert.equal(await rawBase.head('w/dest/weird/evil.txt'), null);
-  assert.equal(await rawBase.head('w/src/weird/../evil.txt'), null);
-  assert.equal(await rawBase.head('w/src/ok.txt'), null);
+  assert.equal(await rawBase.head('w/dest/ok.txt'), null);
 });
 
 test('panel/server contract sanity: batch API helpers send exact payloads, chunkKeys max 1000, reverseMoveEntries undo order', async () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { makeDb, fullPermissions } from './helpers/index.ts';
 import { HttpError } from '../src/errors.ts';
-import type { Caller, SqlDriver } from '../src/types.ts';
+import type { Caller, Hook, SqlDriver } from '../src/types.ts';
 import { createVersionRegistry } from '../src/core/versions.ts';
 import { hashPassword, verifyPassword } from '../src/auth/password.ts';
 import {
@@ -15,6 +15,8 @@ import {
   parseCookies,
 } from '../src/auth/session.ts';
 import { createAuthSystem } from '../src/auth/system.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
+import { createSystemHooks } from '../src/auth/system-hooks.ts';
 import {
   PUBLIC_ROLE,
   anonymousCaller,
@@ -759,102 +761,203 @@ test('verifyLogin matches username or email case-insensitively and never leaks t
   assert.equal((await auth.verifyLogin('bob', 'password456'))?.email, null);
 });
 
-test('login calls onLogin, allows role overrides, and propagates denials', async () => {
+test('login dispatches auth.login hooks, exposes metadata/input, allows role overrides, and hides the password', async () => {
   const sql = makeDb();
   const versions = createVersionRegistry();
   const request = new Request('http://localhost/admin/auth/login', { method: 'POST' });
-  const seen: { value: { username: string; role: string; request: Request } | null } = {
-    value: null,
-  };
-  const auth = createAuthSystem({
-    sql,
-    versions,
-    adminRole: 'admin',
-    hooks: {
-      onLogin: async (ctx) => {
-        seen.value = {
-          username: ctx.user.username,
-          role: ctx.user.role,
-          request: ctx.request,
-        };
-        return { role: 'editor' };
+  const caller = anonymousCaller();
+  const seen: {
+    before?: {
+      event: string;
+      request: Request | undefined;
+      caller: Caller | undefined;
+      inputKeys: string[];
+      identifier: string;
+      ctxKeys: string[];
+    };
+    after?: {
+      request: Request | undefined;
+      caller: Caller | undefined;
+      inputKeys: string[];
+      identifier: string;
+      username: string;
+      storedRole: string;
+      role: string;
+      ctxKeys: string[];
+    };
+  } = {};
+
+  const hooks = createHookRegistry({
+    system: createSystemHooks({ sql, adminRole: 'admin' }),
+    user: [
+      {
+        event: 'auth.login',
+        before: (ctx) => {
+          seen.before = {
+            event: ctx.event,
+            request: ctx.request,
+            caller: ctx.caller,
+            inputKeys: Object.keys(ctx.input).sort(),
+            identifier: ctx.input.identifier,
+            ctxKeys: Object.keys(ctx).sort(),
+          };
+        },
+        after: (ctx) => {
+          seen.after = {
+            request: ctx.request,
+            caller: ctx.caller,
+            inputKeys: Object.keys(ctx.input).sort(),
+            identifier: ctx.input.identifier,
+            username: ctx.result.user.username,
+            storedRole: ctx.result.user.role,
+            role: ctx.result.role,
+            ctxKeys: Object.keys(ctx).sort(),
+          };
+          ctx.result.role = 'editor';
+        },
       },
-    },
+    ],
   });
+  const auth = createAuthSystem({ sql, versions, adminRole: 'admin', hooks });
   await auth.migrate();
   await insertRole(sql, 'editor');
   await insertUser(sql, { username: 'alice', password: 'password123', role: '' });
 
-  const result = await auth.login('alice', 'password123', request);
-  assert.ok(result);
+  const result = await auth.login('alice', 'password123', { caller, request });
   assert.equal(result.user.username, 'alice');
   assert.equal(result.user.role, '');
   assert.equal(result.role, 'editor');
-  const firstSeen = seen.value;
-  assert.ok(firstSeen);
-  assert.equal(firstSeen.username, 'alice');
-  assert.equal(firstSeen.role, '');
-  assert.equal(firstSeen.request, request);
 
-  // Bad credentials return null without invoking the hook.
-  seen.value = null;
-  assert.equal(await auth.login('alice', 'wrong-password', request), null);
-  assert.equal(seen.value, null);
+  const before = seen.before;
+  assert.ok(before);
+  assert.equal(before.event, 'auth.login');
+  assert.equal(before.request, request);
+  assert.equal(before.caller, caller);
+  assert.deepEqual(before.inputKeys, ['identifier']);
+  assert.equal(before.identifier, 'alice');
+  assert.equal(before.ctxKeys.some((key) => /password/i.test(key)), false);
+
+  const after = seen.after;
+  assert.ok(after);
+  assert.equal(after.request, request);
+  assert.equal(after.caller, caller);
+  assert.deepEqual(after.inputKeys, ['identifier']);
+  assert.equal(after.identifier, 'alice');
+  assert.equal(after.username, 'alice');
+  assert.equal(after.storedRole, '');
+  assert.equal(after.role, '');
+  assert.equal(after.ctxKeys.some((key) => /password/i.test(key)), false);
+});
+
+test('login with bad credentials throws 401 UNAUTHENTICATED and runs error hooks without after hooks', async () => {
+  const sql = makeDb();
+  const versions = createVersionRegistry();
+  const request = new Request('http://localhost/admin/auth/login', { method: 'POST' });
+  let beforeCalls = 0;
+  let afterCalls = 0;
+  const errors: Array<{ phase: string; error: unknown; result: unknown }> = [];
+  const hooks = createHookRegistry({
+    system: createSystemHooks({ sql, adminRole: 'admin' }),
+    user: [
+      {
+        event: 'auth.login',
+        before: () => {
+          beforeCalls++;
+        },
+        after: () => {
+          afterCalls++;
+        },
+        error: (ctx) => {
+          errors.push({ phase: ctx.phase, error: ctx.error, result: ctx.result });
+        },
+      },
+    ],
+  });
+  const auth = createAuthSystem({ sql, versions, adminRole: 'admin', hooks });
+  await auth.migrate();
+  await insertUser(sql, { username: 'alice', password: 'password123', role: '' });
+
+  await expectHttpError(
+    auth.login('alice', 'wrong-password', { caller: anonymousCaller(), request }),
+    401,
+    'UNAUTHENTICATED',
+  );
+  assert.equal(beforeCalls, 1);
+  assert.equal(afterCalls, 0);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0]!.phase, 'operation');
+  assert.ok(errors[0]!.error instanceof HttpError);
+  assert.equal(errors[0]!.error.code, 'UNAUTHENTICATED');
+  assert.equal(errors[0]!.result, undefined);
 });
 
 test('login rejects unknown or invalid role overrides and propagates hook errors', async () => {
   const sql = makeDb();
   const versions = createVersionRegistry();
   const request = new Request('http://localhost/admin/auth/login');
+  const ctx = { caller: anonymousCaller(), request };
 
-  const unknownOverride = createAuthSystem({
-    sql,
-    versions,
-    adminRole: 'admin',
-    hooks: { onLogin: () => ({ role: 'ghost' }) },
-  });
+  const makeAuth = (userHooks: Hook[]) => {
+    const hooks = createHookRegistry({
+      system: createSystemHooks({ sql, adminRole: 'admin' }),
+      user: userHooks,
+    });
+    return createAuthSystem({ sql, versions, adminRole: 'admin', hooks });
+  };
+
+  const unknownOverride = makeAuth([
+    {
+      event: 'auth.login',
+      after: (hookCtx) => {
+        hookCtx.result.role = 'ghost';
+      },
+    },
+  ]);
   await unknownOverride.migrate();
   await insertUser(sql, { username: 'alice', password: 'password123', role: '' });
-  await expectHttpError(unknownOverride.login('alice', 'password123', request), 400, 'VALIDATION');
+  await expectHttpError(unknownOverride.login('alice', 'password123', ctx), 400, 'VALIDATION');
 
-  const badType = createAuthSystem({
-    sql,
-    versions,
-    adminRole: 'admin',
-    hooks: { onLogin: () => ({ role: 42 as unknown as string }) },
-  });
-  await expectHttpError(badType.login('alice', 'password123', request), 400, 'VALIDATION');
+  const badType = makeAuth([
+    {
+      event: 'auth.login',
+      after: (hookCtx) => {
+        hookCtx.result.role = 42 as unknown as string;
+      },
+    },
+  ]);
+  await expectHttpError(badType.login('alice', 'password123', ctx), 400, 'VALIDATION');
 
-  const deny = createAuthSystem({
-    sql,
-    versions,
-    adminRole: 'admin',
-    hooks: {
-      onLogin: () => {
+  // A before hook denies before credential verification (even with a wrong password).
+  const deny = makeAuth([
+    {
+      event: 'auth.login',
+      before: () => {
         throw new HttpError(403, 'FORBIDDEN', 'login denied');
       },
     },
-  });
-  await expectHttpError(deny.login('alice', 'password123', request), 403, 'FORBIDDEN');
+  ]);
+  await expectHttpError(deny.login('alice', 'wrong-password', ctx), 403, 'FORBIDDEN');
 
-  const noOverride = createAuthSystem({
-    sql,
-    versions,
-    adminRole: 'admin',
-    hooks: { onLogin: () => undefined },
-  });
-  const ok = await noOverride.login('alice', 'password123', request);
-  assert.equal(ok?.role, '');
+  const noOverride = makeAuth([
+    {
+      event: 'auth.login',
+      after: () => undefined,
+    },
+  ]);
+  const ok = await noOverride.login('alice', 'password123', ctx);
+  assert.equal(ok.role, '');
 });
 
-test('login without onLogin returns the stored role', async () => {
+test('login without hooks returns the stored role', async () => {
   const sql = makeDb();
   const versions = createVersionRegistry();
   const auth = createAuthSystem({ sql, versions, adminRole: 'admin' });
   await auth.migrate();
   await insertUser(sql, { username: 'alice', password: 'password123', role: 'admin' });
-  const result = await auth.login('alice', 'password123', new Request('http://localhost/'));
-  assert.ok(result);
+  const result = await auth.login('alice', 'password123', {
+    caller: anonymousCaller(),
+    request: new Request('http://localhost/'),
+  });
   assert.equal(result.role, 'admin');
   assert.equal(result.user.username, 'alice');
 });
@@ -865,26 +968,31 @@ test('changePassword validates inputs and updates the stored hash', async () => 
   const auth = createAuthSystem({ sql, versions, adminRole: 'admin' });
   await auth.migrate();
   await insertUser(sql, { username: 'bob', password: 'oldpassword', role: '' });
+  const ctx = { caller: anonymousCaller() };
 
   await expectHttpError(
-    auth.changePassword('missing', 'oldpassword', 'newpassword'),
+    auth.changePassword('missing', 'oldpassword', 'newpassword', ctx),
     404,
     'NOT_FOUND',
   );
-  await expectHttpError(auth.changePassword('bob', 'oldpassword', 'short'), 400, 'VALIDATION');
   await expectHttpError(
-    auth.changePassword('bob', 'oldpassword', 123 as unknown as string),
+    auth.changePassword('bob', 'oldpassword', 'short', ctx),
     400,
     'VALIDATION',
   );
   await expectHttpError(
-    auth.changePassword('bob', 'wrong-password', 'newpassword'),
+    auth.changePassword('bob', 'oldpassword', 123 as unknown as string, ctx),
+    400,
+    'VALIDATION',
+  );
+  await expectHttpError(
+    auth.changePassword('bob', 'wrong-password', 'newpassword', ctx),
     403,
     'FORBIDDEN',
   );
 
   const before = versions.get('_cms_users');
-  await auth.changePassword('bob', 'oldpassword', 'newpassword');
+  await auth.changePassword('bob', 'oldpassword', 'newpassword', ctx);
   assert.equal(versions.get('_cms_users'), before + 1);
 
   assert.equal(await auth.verifyLogin('bob', 'oldpassword'), null);
@@ -895,6 +1003,80 @@ test('changePassword validates inputs and updates the stored hash', async () => 
   );
   assert.match(rows[0]!.hash, /^pbkdf2-sha256\$/);
   assert.equal(await verifyPassword('newpassword', rows[0]!.hash), true);
+});
+
+test('changePassword dispatches auth.password hooks with mutable final input and no secret exposure', async () => {
+  const sql = makeDb();
+  const versions = createVersionRegistry();
+  const request = new Request('http://localhost/admin/auth/password', { method: 'POST' });
+  const caller: Caller = {
+    username: 'bob',
+    role: '',
+    system: false,
+    panel: false,
+    permissions: { tables: {}, folders: {} },
+  };
+  const seen: Array<{
+    phase: 'before' | 'after';
+    request: Request | undefined;
+    caller: Caller | undefined;
+    inputKeys: string[];
+    username: string;
+    newPassword: string;
+    ctxKeys: string[];
+  }> = [];
+  const hooks = createHookRegistry({
+    user: [
+      {
+        event: 'auth.password',
+        before: (ctx) => {
+          seen.push({
+            phase: 'before',
+            request: ctx.request,
+            caller: ctx.caller,
+            inputKeys: Object.keys(ctx.input).sort(),
+            username: ctx.input.username,
+            newPassword: ctx.input.newPassword,
+            ctxKeys: Object.keys(ctx).sort(),
+          });
+          ctx.input.newPassword = 'hookednewpass';
+        },
+        after: (ctx) => {
+          seen.push({
+            phase: 'after',
+            request: ctx.request,
+            caller: ctx.caller,
+            inputKeys: Object.keys(ctx.input).sort(),
+            username: ctx.input.username,
+            newPassword: ctx.input.newPassword,
+            ctxKeys: Object.keys(ctx).sort(),
+          });
+        },
+      },
+    ],
+  });
+  const auth = createAuthSystem({ sql, versions, adminRole: 'admin', hooks });
+  await auth.migrate();
+  await insertUser(sql, { username: 'bob', password: 'oldpassword', role: '' });
+
+  await auth.changePassword('bob', 'oldpassword', 'newpassword', { caller, request });
+
+  assert.equal(seen.length, 2);
+  for (const entry of seen) {
+    assert.equal(entry.request, request);
+    assert.equal(entry.caller, caller);
+    assert.deepEqual(entry.inputKeys, ['newPassword', 'username']);
+    assert.equal(entry.username, 'bob');
+    assert.equal(entry.ctxKeys.some((key) => /password/i.test(key)), false);
+  }
+  assert.equal(seen[0]!.phase, 'before');
+  assert.equal(seen[0]!.newPassword, 'newpassword');
+  assert.equal(seen[1]!.phase, 'after');
+  assert.equal(seen[1]!.newPassword, 'hookednewpass');
+
+  assert.equal(await auth.verifyLogin('bob', 'oldpassword'), null);
+  assert.equal(await auth.verifyLogin('bob', 'newpassword'), null);
+  assert.ok(await auth.verifyLogin('bob', 'hookednewpass'));
 });
 
 // ---------------------------------------------------------------------------
@@ -1041,7 +1223,7 @@ test('resolveCaller resolves cookie sessions, anonymous visitors, and deleted ro
   });
 });
 
-test('resolveCaller prefers custom authenticate hooks and treats null as anonymous', async () => {
+test('resolveCaller dispatches auth.authenticate hooks for before short-circuits and after overrides', async () => {
   const sql = makeDb();
   const versions = createVersionRegistry();
   const auth = createAuthSystem({ sql, versions, adminRole: 'admin' });
@@ -1055,55 +1237,122 @@ test('resolveCaller prefers custom authenticate hooks and treats null as anonymo
     system: false,
     permissions: fullPermissions(),
   };
-  let received: Request | null = null;
-
-  const withHook = await resolveCaller(new Request('http://localhost/'), {
-    auth,
-    secret,
-    hooks: {
-      authenticate: async (req) => {
-        received = req;
-        return custom;
-      },
-    },
-  });
-  assert.ok(received);
-  assert.equal(withHook, custom);
-
-  // A valid cookie is ignored when authenticate is configured and returns a caller.
-  const token = await signSession({ u: 'alice', r: 'admin' }, secret, 3600);
-  const reqWithCookie = cookieRequest(`${SESSION_COOKIE}=${token}`);
-  const hookedCookie = await resolveCaller(reqWithCookie, {
-    auth,
-    secret,
-    hooks: { authenticate: async () => custom },
-  });
-  assert.equal(hookedCookie, custom);
-
-  // null -> anonymous with public permissions.
-  const anon = await resolveCaller(reqWithCookie, {
-    auth,
-    secret,
-    hooks: { authenticate: async () => null },
-  });
-  assert.deepEqual(anon, {
+  const anonExpected = {
     username: null,
     role: '',
     system: false,
     panel: false,
     permissions: publicPerms,
+  };
+
+  let receivedRequest: Request | null = null;
+  const withBeforeHook = await resolveCaller(new Request('http://localhost/'), {
+    auth,
+    secret,
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'auth.authenticate',
+          before: (ctx) => {
+            receivedRequest = ctx.request;
+            ctx.input.caller = custom;
+          },
+        },
+      ],
+    }),
   });
+  assert.ok(receivedRequest);
+  assert.equal(withBeforeHook, custom);
+
+  // A valid cookie is ignored when a before hook sets input.caller.
+  const token = await signSession({ u: 'alice', r: 'admin' }, secret, 3600);
+  const reqWithCookie = cookieRequest(`${SESSION_COOKIE}=${token}`);
+  const hookedCookie = await resolveCaller(reqWithCookie, {
+    auth,
+    secret,
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'auth.authenticate',
+          before: (ctx) => {
+            ctx.input.caller = custom;
+          },
+        },
+      ],
+    }),
+  });
+  assert.equal(hookedCookie, custom);
+
+  // input.caller = null forces anonymous with public permissions, ignoring a valid cookie.
+  const beforeNull = await resolveCaller(reqWithCookie, {
+    auth,
+    secret,
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'auth.authenticate',
+          before: (ctx) => {
+            ctx.input.caller = null;
+          },
+        },
+      ],
+    }),
+  });
+  assert.deepEqual(beforeNull, anonExpected);
+
+  // An after hook can replace the resolved cookie caller.
+  let observedAfter: Caller | null | undefined;
+  const afterCustom = await resolveCaller(reqWithCookie, {
+    auth,
+    secret,
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'auth.authenticate',
+          after: (ctx) => {
+            observedAfter = ctx.result;
+            ctx.result = custom;
+          },
+        },
+      ],
+    }),
+  });
+  assert.ok(observedAfter);
+  assert.equal(observedAfter.username, 'alice');
+  assert.equal(afterCustom, custom);
+
+  // An after hook can also force anonymous by setting ctx.result = null.
+  const afterNull = await resolveCaller(reqWithCookie, {
+    auth,
+    secret,
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'auth.authenticate',
+          after: (ctx) => {
+            ctx.result = null;
+          },
+        },
+      ],
+    }),
+  });
+  assert.deepEqual(afterNull, anonExpected);
 
   // Hook errors propagate.
   await expectHttpError(
     resolveCaller(new Request('http://localhost/'), {
       auth,
       secret,
-      hooks: {
-        authenticate: async () => {
-          throw new HttpError(401, 'UNAUTHENTICATED', 'nope');
-        },
-      },
+      hooks: createHookRegistry({
+        user: [
+          {
+            event: 'auth.authenticate',
+            before: () => {
+              throw new HttpError(401, 'UNAUTHENTICATED', 'nope');
+            },
+          },
+        ],
+      }),
     }),
     401,
     'UNAUTHENTICATED',

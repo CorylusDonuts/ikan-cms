@@ -26,7 +26,7 @@ differ on panel/engine additions below, these amendments win.
 | Base path | Runtime-injected (`__CMS_BASE_PATH_JSON__` replaced by asset handler) so the panel works at `/admin`, `/`, `/foo/bar`, etc. History-API routing (no hash). |
 | Rename table/column | Out of scope (engine has no such endpoints). Table editor covers create/drop table, add/drop column, create/drop index. |
 | BLOB editing | Read-only in row forms (HTTP JSON cannot carry binary). |
-| Lockout guards | None (removed by design in PLAN §4.7). RBAC UI shows an advisory warning. Recovery is `onStartup` + `hashPassword` / raw SQL. |
+| Lockout guards | None (removed by design in PLAN §4.7). RBAC UI shows an advisory warning. Recovery is a `lifecycle.startup` hook + `hashPassword` / raw SQL. |
 
 ---
 
@@ -91,22 +91,36 @@ folder_permissions TEXT
   take the full `RoleAccess`, `createCms.as/admin/asUser/connect` use `auth.accessFor(...)`.
 - `resolveCaller`: cookie valid → `access = await auth.accessFor(payload.r)`. Returns
   `{ username: payload.u, role: payload.r, system: false, panel: access.panel, permissions: access.permissions }`.
-  Missing/invalid cookie or `hooks.authenticate` null → `anonymousCaller(await auth.accessFor('').then(a => a.permissions))`
-  (panel false). A custom `authenticate` hook returns a full `Caller` (host sets `panel`, document).
+  `resolveCaller` dispatches the `auth.authenticate` event hook (`HOOKS_PLAN.md` §3.4): a `before`
+  hook may set `ctx.input.caller` to a full `Caller` (short-circuit success; host sets `panel`,
+  document) or `null` (short-circuit anonymous); `after` hooks may replace `ctx.result`. Left
+  `undefined`, cookie resolution runs; missing/invalid cookie or final `null` →
+  `anonymousCaller(await auth.accessFor('').then(a => a.permissions))` (panel false). Explicit
+  programmatic `opts.caller` bypasses `auth.authenticate`.
 
-**System hooks (`src/auth/system-hooks.ts`)**
-- `_cms_roles` insert/update: `panel_access` if present must be boolean or 0/1 (also accept '0'/'1'
+**System hooks (`src/auth/system-hooks.ts`, built-in `Hook[]`, registered before user hooks)**
+- `rows.insert` / `rows.update` `before` hooks matched to `_cms_roles`: `panel_access` if present
+  must be boolean or 0/1 (also accept '0'/'1'
   from raw clients? accept boolean or number 0/1 or string '0'/'1' → canonicalize to 0 or 1, anything
   else VALIDATION). If the target/created role name is `''` (public) and canonical panel is 1 →
   VALIDATION `'public role cannot have panel access'`, on insert without `panel_access`, DB default 0.
+- `rows.delete` `before` matched to `_cms_roles` blocks deleting built-in/in-use roles;
+  `auth.login` `after` validates the final `result.role` is a string and exists in `_cms_roles`;
+  `_cms_users` `rows.*` hooks cover validation, hashing, and `password_hash` stripping
+  (`HOOKS_PLAN.md` §3.7). User hooks are trusted and may mutate input after built-in `before` hooks.
 - No lockout guard changes.
 
 **Auth routes (`src/http/routes/auth.ts`)**
 - `POST /auth/login` (on success): resolve `access = await auth.accessFor(result.role)`, respond
   `200 { data: { username, role, panel: access.panel, permissions: access.permissions } }` + cookie.
+  `auth.login` hooks run around credential verification; bad credentials throw
+  `401 UNAUTHENTICATED 'Invalid credentials'` so `error` hooks observe failures, and the system
+  `auth.login` `after` hook validates final `result.role`.
 - `GET /auth/me` (authenticated): `200 { data: { username, role, panel: caller.panel, permissions: caller.permissions } }`.
   Anonymous/system (username null) → 401 as today.
-- `/auth/logout`, `/auth/password` unchanged.
+- `/auth/logout` dispatches `auth.logout` around cookie clearing; `/auth/password` calls
+  `auth.changePassword(..., ctx)` (explicit `CallCtx`) and dispatches `auth.password`; secrets are
+  never exposed in hook context.
 
 ### 2.2 Aggregate query support (`aggregate=count`)
 
@@ -125,19 +139,21 @@ export type AggregateSpec = { fn: 'count'; column: '*'; alias: 'count' }; // fut
   (empty tokens VALIDATION). Only `count` allowed (unknown → VALIDATION). Duplicate `count` →
   VALIDATION, alias always `'count'`.
 
-**Executor (`src/core/execute.ts`)**
-- Add to `Executor`:
+**RowsService (`src/core/rows-service.ts`)**
+- Add to `RowsService`:
   ```ts
   selectWithAggregates(table: string, query: SelectQuery, aggregates: AggregateSpec[], ctx: CallCtx):
     Promise<{ rows: Row[]; aggregates: Record<string, number> }>;
   ```
-- Pipeline: schema fetch → RBAC `read` → **one** `runBeforeQuery` → `validateSelectQuery` →
-  rows path exactly like `select` (compile/cache `q|…`/afterRead clone) → for each aggregate:
-  compile from the same post-hook `effectiveQuery.filter` (ignores select/sort/limit/offset),
-  cache key `c|v1|${versions.get(name)}|${sql}|${JSON.stringify(params)}` in the same
-  `ByteLru<Row[]>` storing `[{ n: total }]` → result `{ [alias]: Number(...) }`.
-  `afterRead` runs on rows only, never on aggregate values.
-- `select` stays as today.
+- Pipeline: initial schema lookup → RBAC `read` → **one** `rows.select` event dispatch (single
+  `before` phase with mutable `{ table, query }`; if `before` changes `table`, schema is
+  re-resolved for final input) → `validateSelectQuery` on final query → rows path exactly like
+  `select` (compile/cache `q|…`; clone cached rows before `after` only when a matched hook has
+  `after`) → for each aggregate: compile from the same final `query.filter` (ignores
+  select/sort/limit/offset), cache key `c|v1|${versions.get(finalName)}|${fragment.sql}|${JSON.stringify(fragment.params)}`
+  in the same `ByteLru<Row[]>` storing `[{ n: total }]` → result `{ [alias]: Number(...) }`.
+  `after` hooks mutate `ctx.result` rows only, never aggregate values.
+- `select` uses the same `rows.select` dispatch (no separate select-specific hook API).
 
 **HTTP `/items/:table` list**
 - Query params (existing): `filter`, `select`, `sort`, `limit`, `offset`.
@@ -148,21 +164,28 @@ export type AggregateSpec = { fn: 'count'; column: '*'; alias: 'count' }; // fut
   `{ data, meta: { limit, offset, aggregates?: Record<string, number> } }`. No `CmsClient.query(aggregate)` needed.
 
 **Semantics tests**: count respects filter/search. Ignores limit/offset (offset past end still
-returns total). Shares post-`beforeQuery` filter. Unaffected by `afterRead`, RBAC read required.
-Cache hit on repeat + invalidation on write/DDL. Unknown aggregate/duplicates → 400. System table
-`_cms_users?aggregate=count` allowed with read permission (counts rows, no hash exposure).
+returns total). Shares the final `rows.select` `before` filter; `after` hooks affect rows only,
+never `meta.aggregates.count`; RBAC read required. Cache hit on repeat + invalidation on write/DDL.
+Unknown aggregate/duplicates → 400. System table `_cms_users?aggregate=count` allowed with read
+permission (counts rows, no hash exposure).
 
 ### 2.3 DDL: drop index
 
-- `SchemaService.dropIndex(table: string, name: string): Promise<TableSchema>`:
-  validate identifiers, table system → VALIDATION 400, table missing → 404, index must exist on
-  that table (else 404), reject SQLite internal `sqlite_autoindex_*`/`sqlite_*` (VALIDATION 400),
-  `DROP INDEX "<name>"`, map SQLite errors to VALIDATION 400, bump version/invalidate caches, return
-  fresh schema.
-- Route `DELETE /tables/:table/indexes/:name` requires `delete` permission on the table (same guard/order as
-  other DDL routes: identifier validation, system-table rejection, then `canTable` → `denied`), then returns
+- `SchemaService.dropIndex(table: string, name: string, ctx: CallCtx): Promise<TableSchema>`:
+  initial identifier/system-table validation + `delete` RBAC (`SchemaService` owns DDL RBAC and
+  takes a required `CallCtx`), then dispatches one `schema.dropIndex` event with mutable
+  `{ table, index }` input (trusted `before` retargeting; final input structurally validated, RBAC
+  not re-run); operation validates identifiers, table system → VALIDATION 400, table missing → 404,
+  index must exist on that table (else 404), rejects SQLite internal `sqlite_autoindex_*`/`sqlite_*`
+  (VALIDATION 400), runs `DROP INDEX "<name>"`, maps SQLite errors to VALIDATION 400, bumps
+  version/invalidates caches, returns fresh schema.
+- Route `DELETE /tables/:table/indexes/:name` parses params and calls `schema.dropIndex(table, name,
+  callCtx(ctx))`; DDL RBAC lives in `SchemaService` (shared by hooks and routes), returning
   200 `{ data: TableSchema }`.
-- `dropIndex` also available via programmatic SchemaService. Tests for guards/permissions/caches.
+- All SchemaService DDL mutation methods (`createTable`, `dropTable`, `addColumn`, `dropColumn`,
+  `createIndex`, `dropIndex`) take a required `CallCtx` and dispatch their `schema.*` events;
+  `ensureSchema` remains hook-free. `dropIndex` is also available programmatically. Tests for
+  guards/permissions/hooks/caches.
 
 ### 2.4 Files: move/batch delete, conditional PUT, hidden filtering
 
@@ -174,9 +197,10 @@ Cache hit on repeat + invalidation on write/DDL. Unknown aggregate/duplicates �
     boolean default false. `from === to` → VALIDATION.
   - Permissions (file-service helpers): source requires `read` + `delete` (`canFolder`, denied 401/403),
     destination requires `write`, destination `to` must be non-directory (no trailing slash already).
-  - Hook: add `op: 'move'` and optional `from`/`to` to `FileAccessCtx`? Simpler: `onFileAccess` is
-    invoked once with `{ op: 'move', key: from, to, caller, request }` before any R2 operation
-    (types: extend `FileAccessCtx` with `op: 'move'` and optional `to?: string`), denial = throw HttpError.
+  - Hook: one `files.move` event dispatch with mutable `{ from, to, overwrite? }` input and
+    caller/request meta before any R2 operation (`HOOKS_PLAN.md` §3.4); `before` throw denies.
+    Final mutated paths are re-normalized/validated before blob operations; folder RBAC is not
+    re-run on trusted hook retargeting.
   - Behaviour: `blob.head(from)` null → 404. If `blob.head(to)` exists and `!overwrite` → 409 CONFLICT.
     Otherwise `blob.get(from)` (object) → `blob.put(to, object.body, { contentType: object.contentType, custom: head.custom })`
     → `blob.delete(from)`. Copy-then-delete is not atomic (R2 has no rename), which you should document. If put fails
@@ -194,20 +218,24 @@ Cache hit on repeat + invalidation on write/DDL. Unknown aggregate/duplicates �
   (`read`+`delete` on the source prefix, `write` on the destination prefix) before any listing
   (anonymous `401` / unauthorized `403`, zero R2 calls even for empty prefixes), then lists one
   page of source keys (prefix listing includes hidden `.keep`/dotfiles), runs **per-object
-  preflight** before any write, checking RBAC (`read`+`delete` source, `write` destination, any explicit
-  deny aborts the whole page with no writes), `onFileAccess` per object (`op:'move'`, source key +
-  destination key, throw aborts the page), and conflict `head` checks when `overwrite` is not
-  true (`409 CONFLICT`, nothing moved), then executes sequential best-effort copy-then-delete
-  (non-atomic) and returns `{ moved: [{from,to}], failed: [{from,to,code,message}], nextCursor }`.
+  preflight** before any write: RBAC (`read`+`delete` source, `write` destination, any explicit
+  deny aborts the whole page with no writes), then prepares one `files.move` event occurrence per
+  object and runs **all** `before` phases before any mutation (a `before` throw aborts the whole
+  page with no writes; failing item's `error` hooks run), re-normalizes/validates final mutated
+  paths, runs conflict `head` checks on final destinations when `overwrite` is not true
+  (`409 CONFLICT`, nothing moved), then executes sequential best-effort copy-then-delete
+  (non-atomic) with per-item `after`/`error` phases (an item `after` throw is recorded as that
+  item's failed entry) and returns `{ moved: [{from,to}], failed: [{from,to,code,message}], nextCursor }`.
   Per-item failure messages for non-`HttpError`s are `'Internal error'` (no driver leak). Callers
   repeat with `cursor` until `nextCursor` is `null`.
 - Batch delete is `POST /files/delete` with **exactly one** of `{ keys: string[] }` (non-empty,
   ≤1000 entries, normalized + deduped, `limit`/`cursor` rejected) or `{ prefix, limit?, cursor? }`
   (normalized non-empty non-root prefix, root `""`/`"/"` → `400 VALIDATION`, prefix-level
   `delete` permission covering the prefix is checked before listing). Both modes list keys,
-  preflight `delete` RBAC and `onFileAccess` (`op:'delete'`) per key before any deletion (any
-  denial aborts with `403`/`401` and no writes), then delete sequentially best-effort with
-  sanitized per-item failure messages and
+  preflight `delete` RBAC per key before any deletion (any denial aborts with `403`/`401` and no
+  writes), prepare one `files.delete` event occurrence per key and run all `before` phases before
+  any deletion (a `before` throw aborts with no writes; failing item's `error` hooks run), then
+  delete sequentially best-effort with per-item `after`/`error` and sanitized failure messages and
   return `{ deleted: string[], failed: [{key,code,message}], nextCursor }`
   (`nextCursor: null` for keys mode, loop cursor for prefix mode). Prefix delete includes hidden
   keys (`.keep` markers). `FileService.deleteKeys(keys, ctx)` and
@@ -276,10 +304,10 @@ Cache hit on repeat + invalidation on write/DDL. Unknown aggregate/duplicates �
 
 | Change | Where |
 |---|---|
-| `panel_access` column + seed + hooks validation + `RoleAccess`/`Caller.panel`/`RoleRow.panel` + `accessFor` + login/me snapshot | auth/types/create |
-| `AggregateSpec`, `parseAggregates`, `compileAggregate`, `Executor.selectWithAggregates`, `?aggregate=count`, client `aggregates` | query/execute/http/client |
-| `dropIndex` + `DELETE /tables/:table/indexes/:name` | schema/routes |
-| `POST /files/move` (object + folder modes), `POST /files/delete` (keys + prefix modes), FileService.move/movePrefix/deleteKeys/deletePrefix, FileAccessCtx `move`/`to`, conditional PUT + `PRECONDITION_FAILED`(412), `includeHidden=1` default-hide dotfiles | files/routes/errors |
+| `panel_access` column + seed + system `rows.*` hook validation + `RoleAccess`/`Caller.panel`/`RoleRow.panel` + `accessFor` + login/me snapshot | auth/types/create |
+| `AggregateSpec`, `parseAggregates`, `compileAggregate`, `RowsService.selectWithAggregates`, `?aggregate=count`, client `aggregates` | query/rows-service/http/client |
+| `dropIndex` + `DELETE /tables/:table/indexes/:name` (`schema.dropIndex` event, CallCtx) | schema/routes |
+| `POST /files/move` (object + folder modes), `POST /files/delete` (keys + prefix modes), FileService.move/movePrefix/deleteKeys/deletePrefix, `files.move`/`files.delete` event hooks, conditional PUT + `PRECONDITION_FAILED`(412), `includeHidden=1` default-hide dotfiles | files/routes/errors |
 | Base-path sentinel substitution, panel build scripts, `panelAssets` generated | assets/build |
 
 Update `PLAN.md` frozen contracts for the above as lead edits before Wave UI-0.
@@ -537,7 +565,7 @@ our `/files` API + P0 changes.
 - **Delete**: confirm (single or N selected), files: batch keys via `POST /files/delete { keys }`
   (chunked to ≤1000 keys per request), folders: paginated server prefix `POST /files/delete
   { prefix }` (loop `nextCursor` until `null`; includes hidden `.keep` markers server-side).
-  Server-side per-key RBAC/hook preflight aborts that batch/page with no deletions on any deny.
+  Server-side per-key RBAC/`files.delete` event-hook preflight aborts that batch/page with no deletions on any deny.
   `.failed` entries and request errors are surfaced. Clear selection and refresh. Not undoable.
 - **Download / Preview**: download via GET blob → anchor `download`, multi-download loops files,
   preview dialog for images (`img` via object URL), audio/video tags, text (fetch text, cap e.g.
@@ -570,7 +598,7 @@ text). Visibility per capability matrix.
     (`*` presence/action counts, folder prefixes count), actions Edit/Open, Delete (hidden for `''`
     and `adminRole`, delete confirm, 409 shown). Create role button (write).
   - Advisory banner: "There is no lockout guard, so removing your own admin/panel access or deleting
-    users may require recovery via startup hook / database."
+    users may require recovery via `lifecycle.startup` hook / database."
 - **Role editor** (`/rbac/roles/new`, `/rbac/roles/:name`, public editable as `/rbac/roles/~` mapped
   from `''`):
   - Name (create only, immutable existing, server rules), `panel_access` checkbox (disabled for
@@ -584,7 +612,7 @@ text). Visibility per capability matrix.
       row removed via remove button). Provide remove-row (delete key) vs leave row empty with
       distinct visual state, server canonicalization handles `{"t":[]}`.
     - Save builds `table_permissions` JSON object (actions ordered read, write, delete) stringified
-      into the items column, engine hook validates/canonicalizes.
+      into the items column, system `rows.insert`/`rows.update` `before` hooks validate/canonicalize.
   - **Folder permissions**: rows prefix text (e.g. `media/`, `media/public/`, `*`) + R/W/D
     checkboxes, add/remove, hint: case-sensitive, longest-prefix wins, explicit prefix shadows `*`.
     Saved as JSON string in `folder_permissions`.
@@ -612,17 +640,19 @@ text). Visibility per capability matrix.
   - `panel_access`: seeded admin=1/public=0, `accessFor` cache (+ version invalidation on role
     update/delete, missing role → panel false/empty), public-role panel validation, `/auth/me` and
     login snapshot shapes (permissions included, crafted cookie role lookup), `asUser`/`admin`/`as`
-    Caller.panel. Hooks canonicalization.
+    Caller.panel. System `rows.insert`/`rows.update` hook canonicalization.
   - Aggregates: `parseAggregates` (absent/empty/invalid/duplicate), `compileAggregate` SQL/binding,
-    route `meta.aggregates.count` with filters/hooks/RBAC/caching/invalidation/offset past end.
-    Client `list` with aggregates, injection/edge values.
-  - `dropIndex`: permission mapping, system/internal rejection, missing table/index, error mapping,
-    version bump/cache invalidation, `/schema` reflects removal.
+    route `meta.aggregates.count` with filters/`rows.select` hooks/RBAC/caching/invalidation/offset
+    past end. Client `list` with aggregates, injection/edge values.
+  - `dropIndex`: `schema.dropIndex` event/RBAC/CallCtx, permission mapping, system/internal rejection,
+    missing table/index, error mapping, version bump/cache invalidation, `/schema` reflects removal.
   - Files: object + folder moves, covering per-key permission preflight (read+delete source, write dest,
-    nested explicit denies, anon 401/auth 403 with zero writes), `onFileAccess` hook per object
-    before writes, 404/409/overwrite, metadata preserved, folder pagination via `limit`/`cursor`,
+    nested explicit denies, anon 401/auth 403 with zero writes), `files.move` hook per object
+    before writes (batch `before` phases all preflighted before any mutation), 404/409/overwrite,
+    metadata preserved, folder pagination via `limit`/`cursor`,
     validation (mixed slashes, root, self/descendant, invalid limit/cursor), batch delete keys +
-    prefix (dedupe, NOT_FOUND reporting, hidden keys, pagination, per-key preflight/hook),
+    prefix (dedupe, NOT_FOUND reporting, hidden keys, pagination, per-key preflight/`files.delete`
+    hooks),
     conditional PUT statuses/header parsing, 412 code, no body consumption, interaction with
     existing PUT, `includeHidden` hidden defaults (dotfiles + `.keep` files/folders), cursor
     behavior, direct-key access unaffected.
@@ -663,7 +693,8 @@ and reviews.
 ### Wave UI-0: Engine prerequisites (3 parallel delegates, disjoint files)
 Depends on: current repo green. Lead first amends `PLAN.md` + `src/types.ts` (`RoleAccess`,
 `Caller.panel`, `RoleRow.panel`, `SessionInfo`, `AggregateSpec`, `PRECONDITION_FAILED` in ErrorCode,
-`FileAccessCtx` `op:'move'` + optional `to`) and creates/edits `src/panel/` placeholder package
+`Hook[]` event hooks / `files.move` event, `RowsService`, `CallCtx.skipHooks` per `HOOKS_PLAN.md`
+§3) and creates/edits `src/panel/` placeholder package
 scripts if needed. Delegates may run in parallel. Every P0 contract is frozen in this document.
 
 - **UI-0a: Auth/RBAC panel flag + snapshot + create.ts/index.ts wiring.**
@@ -672,10 +703,10 @@ scripts if needed. Delegates may run in parallel. Every P0 contract is frozen in
   tests `test/auth.test.ts`, `test/system-hooks.test.ts`, `test/routes-auth.test.ts`, `test/e2e.test.ts`.
   Implement §2.1. Also implement in `src/create.ts`: caller plumbing via `accessFor` (admin/as/asUser/
   connect/resolveCaller panel flag), and `CmsClient.list` `aggregates?: Array<'count'>` support
-  (passes an `AggregateSpec[]` to `executor.selectWithAggregates`, and the method signature is frozen in
-  §2.2, executor implementation is UI-0b's file) returning `meta.aggregates`. Update affected tests.
+  (passes an `AggregateSpec[]` to `rows.selectWithAggregates`, and the method signature is frozen in
+  §2.2; `RowsService` implementation is UI-0b's file) returning `meta.aggregates`. Update affected tests.
 - **UI-0b: Query aggregates + drop index + assets sentinel.**
-  Owns `src/core/query/compile.ts`, `src/core/execute.ts`, `src/http/query.ts`,
+  Owns `src/core/query/compile.ts`, `src/core/rows-service.ts`, `src/http/query.ts`,
   `src/http/routes/items.ts`, `src/core/schema/service.ts`, `src/http/routes/tables.ts`,
   `src/http/assets.ts`, tests `test/query.test.ts`, `test/http-query.test.ts`,
   `test/execute.test.ts`, `test/ddl.test.ts`, `test/schema.test.ts`, `test/routes-items.test.ts`,
@@ -758,8 +789,8 @@ pass.
 Extends the Files explorer so folder rename/move and recursive delete are handled by the engine
 instead of client-side recursive listing/per-file loops:
 - **Engine**: `POST /files/move` folder mode (`FileService.movePrefix`) and `POST /files/delete`
-  (`FileService.deleteKeys` / `deletePrefix`) with per-key RBAC + `onFileAccess` + conflict
-  preflight (no writes on denial/conflict), bounded `limit`/`cursor` batching, and
+  (`FileService.deleteKeys` / `deletePrefix`) with per-key RBAC + `files.move`/`files.delete`
+  event hooks + conflict preflight (no writes on denial/conflict), bounded `limit`/`cursor` batching, and
   `{moved|deleted, failed, nextCursor}` responses. Object move, conditional PUT, and
   `CmsClient.files` are unchanged.
 - **Panel**: `Files.svelte`/`api.ts` loop `nextCursor` pages, prompt merge/overwrite, report

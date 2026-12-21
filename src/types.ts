@@ -1,4 +1,7 @@
 import type { ErrorCode } from './errors.ts';
+import type { RowsService } from './core/rows-service.ts';
+import type { FileService } from './files/service.ts';
+import type { SchemaService } from './core/schema/service.ts';
 
 // Frozen public/frozen contract types for @ikan/cms. See PLAN.md §4.1.
 
@@ -226,71 +229,188 @@ export type FileDeleteBatchResult = {
 export type CallCtx = {
   caller: Caller;
   request?: Request;
+  skipHooks?: boolean;
 };
 
-export type BeforeQueryCtx = {
-  action: 'select' | 'insert' | 'update' | 'delete';
-  table: string;
-  query: SelectQuery | null;                 // mutable (select only)
-  values: Record<string, unknown> | null;    // mutable (insert/update)
-  pk: unknown;                               // update/delete
-  caller: Caller;
-  request?: Request;
+export type HookEvent =
+  | 'auth.authenticate'
+  | 'auth.login'
+  | 'auth.logout'
+  | 'auth.password'
+  | 'rows.select'
+  | 'rows.insert'
+  | 'rows.update'
+  | 'rows.delete'
+  | 'files.read'
+  | 'files.list'
+  | 'files.write'
+  | 'files.delete'
+  | 'files.move'
+  | 'schema.createTable'
+  | 'schema.dropTable'
+  | 'schema.addColumn'
+  | 'schema.dropColumn'
+  | 'schema.createIndex'
+  | 'schema.dropIndex'
+  | 'lifecycle.startup';
+
+export type HookDomain = 'auth' | 'rows' | 'files' | 'schema' | 'lifecycle';
+
+export type HookEventPattern =
+  | HookEvent
+  | `${HookDomain}.*`
+  | '*';
+
+export type HookEventInputMap = {
+  'auth.authenticate': { caller?: Caller | null };
+  'auth.login': { identifier: string };
+  'auth.logout': Record<string, never>;
+  'auth.password': { username: string; newPassword: string };
+  'rows.select': { table: string; query: SelectQuery };
+  'rows.insert': { table: string; values: Row };
+  'rows.update': { table: string; pk: unknown; values: Row };
+  'rows.delete': { table: string; pk: unknown };
+  'files.read': {
+    key: string;
+    kind: 'head' | 'get';
+    range?: { offset: number; length: number };
+  };
+  'files.list': {
+    prefix: string;
+    cursor?: string;
+    limit?: number;
+    includeHidden?: boolean;
+  };
+  'files.write': {
+    key: string;
+    meta: { contentType?: string; custom?: Record<string, string> };
+  };
+  'files.delete': { key: string };
+  'files.move': { from: string; to: string; overwrite?: boolean };
+  'schema.createTable': { spec: TableSpec };
+  'schema.dropTable': { table: string };
+  'schema.addColumn': { table: string; column: ColumnSpec };
+  'schema.dropColumn': { table: string; column: string };
+  'schema.createIndex': { table: string; index: IndexSpec };
+  'schema.dropIndex': { table: string; index: string };
+  'lifecycle.startup': StartupCtx;
 };
 
-export type AfterReadCtx = {
-  action: 'select';
-  table: string;
-  rows: Row[];                               // mutable
-  caller: Caller;
-  request?: Request;
+export type HookEventResultMap = {
+  'auth.authenticate': Caller | null;
+  'auth.login': { user: UserRow; role: string };
+  'auth.logout': void;
+  'auth.password': void;
+  'rows.select': Row[];
+  'rows.insert': Row;
+  'rows.update': Row | null;
+  'rows.delete': boolean;
+  'files.read': BlobMeta | BlobObject | null;
+  'files.list': { entries: FileEntry[]; cursor: string | null };
+  'files.write': BlobMeta;
+  'files.delete': boolean;
+  'files.move': BlobMeta;
+  'schema.createTable': TableSchema;
+  'schema.dropTable': void;
+  'schema.addColumn': TableSchema;
+  'schema.dropColumn': TableSchema;
+  'schema.createIndex': TableSchema;
+  'schema.dropIndex': TableSchema;
+  'lifecycle.startup': void;
 };
 
-export type AfterWriteCtx = {
-  action: 'insert' | 'update' | 'delete';
-  table: string;
-  result: Row | null;                        // mutable; null for delete
-  caller: Caller;
-  request?: Request;
+type HookEventMetaMap = {
+  'auth.authenticate': { request: Request };
+  'auth.login': { request?: Request; caller?: Caller };
+  'auth.logout': { caller: Caller; request?: Request };
+  'auth.password': { caller?: Caller; request?: Request };
+  'rows.select': { caller: Caller; request?: Request };
+  'rows.insert': { caller: Caller; request?: Request };
+  'rows.update': { caller: Caller; request?: Request };
+  'rows.delete': { caller: Caller; request?: Request };
+  'files.read': { caller: Caller; request?: Request };
+  'files.list': { caller: Caller; request?: Request };
+  'files.write': { caller: Caller; request?: Request };
+  'files.delete': { caller: Caller; request?: Request };
+  'files.move': { caller: Caller; request?: Request };
+  'schema.createTable': { caller: Caller; request?: Request };
+  'schema.dropTable': { caller: Caller; request?: Request };
+  'schema.addColumn': { caller: Caller; request?: Request };
+  'schema.dropColumn': { caller: Caller; request?: Request };
+  'schema.createIndex': { caller: Caller; request?: Request };
+  'schema.dropIndex': { caller: Caller; request?: Request };
+  'lifecycle.startup': Record<string, never>;
 };
 
-export type FileAccessCtx = {
-  op: 'read' | 'write' | 'delete' | 'list' | 'move';
-  key?: string;                              // object ops (from key for move)
-  to?: string;                               // destination key for move
-  prefix?: string;                           // list op (normalized dir prefix, '' or ends with '/')
-  caller: Caller;
-  request?: Request;
+export type HookEventMeta<E extends HookEvent> = {
+  [K in E]: { event: K } & HookEventMetaMap[K];
+}[E];
+
+export type HookEventBase<E extends HookEvent> = {
+  [K in E]: HookEventMetaMap[K];
+}[E];
+
+export type HookEventInput<E extends HookEvent> = {
+  [K in E]: HookEventInputMap[K];
+}[E];
+
+export type HookEventResult<E extends HookEvent> = {
+  [K in E]: HookEventResultMap[K];
+}[E];
+
+type HookCtxBaseMap = {
+  [K in HookEvent]: {
+    event: K;
+    readonly input: HookEventInputMap[K];
+    rows: RowsService;
+    files: FileService;
+    schema: SchemaService;
+  } & HookEventMetaMap[K];
 };
 
-export type LoginHookCtx = {
-  user: UserRow;
-  request: Request;
+export type MatchCtx<E extends HookEvent> = {
+  [K in E]: Readonly<
+    { event: K; input: Readonly<HookEventInputMap[K]> } & HookEventMetaMap[K]
+  >;
+}[E];
+
+export type BeforeCtx<E extends HookEvent> = HookCtxBaseMap[E];
+
+export type AfterCtx<E extends HookEvent> = {
+  [K in E]: HookCtxBaseMap[K] & { result: HookEventResultMap[K] };
+}[E];
+
+export type ErrorCtx<E extends HookEvent> = {
+  [K in E]: HookCtxBaseMap[K] & {
+    error: unknown;
+    phase: 'before' | 'operation' | 'after';
+    result?: HookEventResultMap[K];
+  };
+}[E];
+
+type EventsOfPattern<P extends HookEventPattern> =
+  P extends '*' ? HookEvent :
+  P extends `${infer D}.*` ? Extract<HookEvent, `${D}.${string}`> :
+  P;
+
+type HookFor<P extends HookEventPattern> = {
+  event: P;
+  match?: (ctx: MatchCtx<EventsOfPattern<P>>) => boolean;
+  before?: (ctx: BeforeCtx<EventsOfPattern<P>>) => Promise<void> | void;
+  after?: (ctx: AfterCtx<EventsOfPattern<P>>) => Promise<void> | void;
+  error?: (ctx: ErrorCtx<EventsOfPattern<P>>) => Promise<void> | void;
 };
 
-export type CreateUserHookCtx = {
-  user: { username: string; email: string | null; role: string };
-  request?: Request;
-};
-
-export type Hooks = {
-  authenticate?: (req: Request) => Promise<Caller | null>;
-  onLogin?: (ctx: LoginHookCtx) => Promise<{ role?: string } | void> | { role?: string } | void;
-  onCreateUser?: (ctx: CreateUserHookCtx) => Promise<{ role?: string } | void> | { role?: string } | void;
-  beforeQuery?: (ctx: BeforeQueryCtx) => Promise<void> | void;      // mutate ctx or throw HttpError
-  afterRead?: (ctx: AfterReadCtx) => Promise<Row[] | void> | Row[] | void;
-  afterWrite?: (ctx: AfterWriteCtx) => Promise<Row | null | void> | Row | null | void;
-  onFileAccess?: (ctx: FileAccessCtx) => Promise<void> | void;      // observe/deny (throw HttpError)
-};
-
+export type Hook =
+  | { [E in HookEvent]: HookFor<E> }[HookEvent]
+  | { [D in HookDomain]: HookFor<`${D}.*`> }[HookDomain]
+  | HookFor<'*'>;
 export type StartupCtx = {
   sql: SqlDriver;
   blob: BlobStore;
   config: CmsConfig;
   ensureSchema: (specs: TableSpec[]) => Promise<void>;
 };
-
-export type StartupHook = (ctx: StartupCtx) => Promise<void> | void;
 
 // ---- Assets / config
 export type AssetManifest = Record<string, { body: string | Uint8Array; contentType: string }>;
@@ -323,8 +443,7 @@ export type CmsConfig = {
   cache?: CacheConfig;                   // defaults: enabled=true, maxBytes=8MiB, ttlMs=15000
   schemaCache?: SchemaCacheConfig;       // defaults: maxBytes=2MiB, ttlMs=60000
   permissionsCache?: PermissionsCacheConfig;  // defaults: maxBytes=256KiB, ttlMs=60000
-  hooks?: Hooks;
-  onStartup?: StartupHook[];
+  hooks?: Hook[];
   assets?: AssetManifest;
   seedAdminUser?: { username: string; password: string };
 };

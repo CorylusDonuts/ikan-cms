@@ -13,7 +13,8 @@ A self-contained CMS engine for **D1-like SQL** + **R2-like blob storage**.
   DDL endpoints for creating tables/columns/indexes.
 - **R2 as a filesystem**: path = object key, no file table or id, directory listing, Range /
   ETag / conditional GET.
-- **Hooks** for authentication and row-level logic, plus programmatic internal access
+- **Event-based hooks** across auth, rows, files, schema DDL, and startup (`before`/`after`/
+  `error` phases, exact/domain-wildcard/`*` patterns), plus programmatic internal access
   (`cms.admin`, `cms.as`, `cms.asUser`, `cms.connect`) through the same pipeline as HTTP.
 - **Embedded admin panel**: a Svelte 5 single-page app generated into `@ikan/cms/assets`
   (`panelAssets`) and served from `basePath` (default `/admin`). It provides login/account
@@ -29,8 +30,8 @@ Package exports (`package.json`):
 | `@ikan/cms/cloudflare` | `src/drivers/cloudflare/index.ts` | `d1Driver`, `r2Store` |
 | `@ikan/cms/assets` | `src/assets.ts` | `panelAssets` (generated, committed `AssetManifest` for the embedded admin panel) |
 
-`hashPassword` is exported for `onStartup` hooks and maintenance scripts that create or repair
-default admin users (§4.4). There are no runtime dependencies.
+`hashPassword` is exported for `lifecycle.startup` hooks and maintenance scripts that create or
+repair default admin users (§4.4). There are no runtime dependencies.
 
 `defaultAssets` is the minimal placeholder HTML manifest used when a host omits `assets`.
 `panelAssets` is the generated panel bundle. They are separate exports (`panelAssets` is not
@@ -143,14 +144,15 @@ export default {
 };
 ```
 
-A complete runnable-style example (including `parseDuration`, hooks, `onStartup` schema, and
-programmatic admin usage) lives in [`examples/cloudflare-worker.ts`](./examples/cloudflare-worker.ts).
-That file is illustrative and is not part of `tsconfig`.
+A complete runnable-style example (including `parseDuration`, hooks closing over `env`
+secrets, a `lifecycle.startup` schema hook, and programmatic admin usage) lives in
+[`examples/cloudflare-worker.ts`](./examples/cloudflare-worker.ts). That file is illustrative
+and is not part of `tsconfig`.
 
 `assets: panelAssets` serves the embedded admin panel at `basePath` (default `/admin`). The
 panel calls the API under `${basePath}/api`. If `assets` is omitted, `createCms` falls back to
 `defaultAssets` (a minimal placeholder HTML document) so the API still works without a UI.
-Create an initial user with `seedAdminUser` or an `onStartup` hook (§4.4), then sign in at
+Create an initial user with `seedAdminUser` or a `lifecycle.startup` hook (§4.4), then sign in at
 `/admin` (or whatever `basePath` you configured). Most hosts only need the import and config
 line above. The default panel bundle is committed and does not need to be rebuilt unless you
 edit `src/panel/**`.
@@ -184,18 +186,23 @@ Before the first request is served, `cms.fetch` (and `connect`/`admin`/`as`/`asU
 1. System migration: creates `_cms_roles` and `_cms_users` if missing, seeds the public role
    (`''`, `panel_access = 0`) and the admin role (`adminRole`, `panel_access = 1`) with wildcard
    permissions, and optionally creates `seedAdminUser` when `_cms_users` is empty.
-2. Each `onStartup` hook, sequentially, receiving `{ sql, blob, config, ensureSchema }`.
+2. Dispatch the `lifecycle.startup` event. Hook `before` phases run sequentially with one
+   shared `ctx.input` object: `{ sql, blob, config, ensureSchema }`. `after` phases run in
+   reverse after all `before` hooks complete. A throw triggers `error` hooks and rejects the
+   startup gate for retry.
 
 If startup fails, the gate resets and the next request retries the whole sequence. Concurrent
 calls share the in-flight startup promise.
 
 There is **no lockout guard** in the engine: deleting the last admin user or editing/stripping
 `adminRole` permissions is allowed by design. To guarantee an admin, either configure
-`seedAdminUser` (seeds only when `_cms_users` is empty) or ensure/repair the admin row in an
-`onStartup` hook using `hashPassword` + `ctx.sql` (system tables exist before user `onStartup`
-hooks run, recipe in §4.4).
+`seedAdminUser` (seeds only when `_cms_users` is empty) or ensure/repair the admin row in a
+`lifecycle.startup` hook using `hashPassword` + `ctx.input.sql` (system tables exist before the
+`lifecycle.startup` event runs, recipe in §4.4). Define hooks inside the config resolver so they
+can close over `env` (Worker bindings/secrets).
 
-To run only the system migration (no `onStartup` hooks) from a script or one-off task:
+To run only the system migration (never dispatches `lifecycle.startup`) from a script or one-off
+task:
 
 ```ts
 await cms.migrate(env);
@@ -222,8 +229,7 @@ const cms = createCms<E>(configOrResolver); // CmsConfig | ((env: E) => CmsConfi
 | `cache` | `{ enabled?: boolean; maxBytes?: number; ttlMs?: number }` | `enabled: true`, `maxBytes: 8 MiB`, `ttlMs: 15000` | Per-isolate query result cache. |
 | `schemaCache` | `{ maxBytes?: number; ttlMs?: number }` | `maxBytes: 2 MiB`, `ttlMs: 60000` | Per-isolate introspected schema + table-name cache. |
 | `permissionsCache` | `{ maxBytes?: number; ttlMs?: number }` | `maxBytes: 256 KiB`, `ttlMs: 60000` | Per-isolate role access cache (`panel_access` flag + parsed permissions). |
-| `hooks` | `Hooks` | none | See §7. |
-| `onStartup` | `StartupHook[]` | none | Run sequentially after system migration, use for schema and default-admin recovery (§4.4). |
+| `hooks` | `Hook[]` | none | Event-based hooks (§7). Define inside the config resolver to close over `env`. |
 | `assets` | `AssetManifest` | `defaultAssets` | `Record<string, { body: string \| Uint8Array; contentType: string }>`. Pass `panelAssets` from `@ikan/cms/assets` to serve the embedded admin panel (§11), omit for the minimal placeholder. |
 | `seedAdminUser` | `{ username: string; password: string }` | none | Created with `role = adminRole` only when `_cms_users` is empty during migration. Username matches `^[A-Za-z0-9_.-]{1,64}$` (excluding `"."` and `".."`), password ≥ 8 chars. |
 
@@ -265,9 +271,10 @@ All routes live under `${api}` where `api = basePath === '/' ? '/api' : basePath
 
 - `HEAD` error responses are **bodyless**: the status and headers (including `Allow` on 405) are
   preserved, with a `null` body.
-- An `HttpError` thrown by `hooks.authenticate` (or during caller resolution inside `fetch`)
-  surfaces as the normal JSON error envelope, `fetch` itself only rejects on wiring/config errors
-  and startup-gate failures. Unexpected errors map to `500` with message `"Internal error"`.
+- An `HttpError` thrown by an `auth.authenticate` hook (or during caller resolution inside
+  `fetch`) surfaces as the normal JSON error envelope, `fetch` itself only rejects on
+  wiring/config errors and startup-gate failures. Unexpected errors map to `500` with message
+  `"Internal error"`.
 
 ### 3.2 Route table
 
@@ -390,8 +397,8 @@ type TableSchema = {
   (post-clamp) value. With `?aggregate=count`, `meta.aggregates.count` holds the total row
   count matching the effective filter (ignoring `select`/pagination), e.g.
   `meta: { limit, offset, aggregates: { count: 42 } }`. Unknown/duplicate `aggregate` tokens →
-  `400 VALIDATION`, RBAC `read` is required and the count shares the `beforeQuery` hook filter
-  and cache invalidation with row queries. `aggregate=count` also works on `_cms_*` tables when
+  `400 VALIDATION`, RBAC `read` is required and the count shares the `rows.select` before-hook
+  filter and cache invalidation with row queries. `aggregate=count` also works on `_cms_*` tables when
   readable (it only counts rows and exposes no hidden columns).
 - `POST /items/:table` takes a JSON object body and returns the inserted row (`201`). Unknown columns
   → `400`, `UNIQUE` violations → `409 CONFLICT`, `NOT NULL` violations → `400 VALIDATION`.
@@ -504,11 +511,11 @@ cms.connect(env, caller?: Caller): Promise<CmsClient>;
 cms.admin(env): Promise<CmsClient>;
 cms.as(env, role: string): Promise<CmsClient>;
 cms.asUser(env, username: string): Promise<CmsClient>;
-cms.migrate(env): Promise<void>;     // system migration only, no onStartup hooks
-cms.ensureStarted(env): Promise<void>; // full startup (system migration + onStartup hooks)
+cms.migrate(env): Promise<void>;     // system migration only, no lifecycle.startup event
+cms.ensureStarted(env): Promise<void>; // full startup (system migration + lifecycle.startup)
 ```
 
-Caller helpers (every call goes through the same executor/RBAC/hooks/cache as HTTP):
+Caller helpers (every call goes through the same RowsService/RBAC/hooks/cache pipeline as HTTP):
 
 | Call | Caller produced |
 |---|---|
@@ -517,7 +524,7 @@ Caller helpers (every call goes through the same executor/RBAC/hooks/cache as HT
 | `cms.admin(env)` | `{ username: null, role: adminRole, system: true, panel, permissions }` from `accessFor(adminRole)` (seeded `panel: true`). |
 | `cms.as(env, role)` | `{ username: null, role, system: true, panel, permissions }` from `accessFor(role)`. |
 | `cms.asUser(env, username)` | Looks up the user (`404` if missing), `{ username, role, system: false, panel, permissions }` from `accessFor(role)`. |
-| `cms.fetch(req, env, { caller })` | Skips cookie/`authenticate` resolution and uses `caller` as-is. |
+| `cms.fetch(req, env, { caller })` | Skips cookie/`auth.authenticate` resolution and uses `caller` as-is. |
 
 Hook authors can distinguish trusted internal callers via `caller.system`, `cms.asUser`
 produces `system: false` with `username` set, just like a logged-in cookie session.
@@ -730,9 +737,10 @@ POST /admin/api/items/_cms_roles
 ### 4.4 Default-admin recovery (no lockout guard)
 
 The engine deliberately does not block stripping `adminRole` permissions or deleting the last
-admin user. If the host needs a guaranteed admin, ensure one in an `onStartup` hook (system
-migration has already created `_cms_roles` / `_cms_users` before user hooks run) using
-`hashPassword` from `@ikan/cms` and `ctx.sql`:
+admin user. If the host needs a guaranteed admin, ensure one in a `lifecycle.startup` hook
+(system migration has already created `_cms_roles` / `_cms_users` before the event runs) using
+`hashPassword` from `@ikan/cms` and `ctx.input.sql`. Define hooks inside the config resolver so
+they can close over `env` (Worker bindings and secrets):
 
 ```ts
 import { createCms, hashPassword } from '@ikan/cms';
@@ -745,35 +753,44 @@ const cms = createCms<Env>((env) => ({
   secret: env.CMS_SECRET,
   sql: d1Driver(env.DB),
   blob: r2Store(env.MEDIA),
-  onStartup: [
-    async (ctx) => {
-      const role = ctx.config.adminRole ?? 'admin';
-      const wildcard = JSON.stringify({ '*': ['read', 'write', 'delete'] });
+  hooks: [
+    {
+      event: 'lifecycle.startup',
+      async before(ctx) {
+        const { sql, config } = ctx.input;
+        const role = config.adminRole ?? 'admin';
+        const wildcard = JSON.stringify({ '*': ['read', 'write', 'delete'] });
 
-      // Repair the admin role's wildcard permissions and panel access (upsert). Use
-      // INSERT OR IGNORE instead if you only want to create the role when absent and
-      // preserve later edits (including panel_access).
-      await ctx.sql.run(
-        `INSERT INTO _cms_roles (name, panel_access, table_permissions, folder_permissions)
-         VALUES (?, 1, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET
-           panel_access = 1,
-           table_permissions = excluded.table_permissions,
-           folder_permissions = excluded.folder_permissions`,
-        [role, wildcard, wildcard],
-      );
+        // Repair the admin role's wildcard permissions and panel access (upsert). Use
+        // INSERT OR IGNORE instead if you only want to create the role when absent and
+        // preserve later edits (including panel_access).
+        await sql.run(
+          `INSERT INTO _cms_roles (name, panel_access, table_permissions, folder_permissions)
+           VALUES (?, 1, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET
+             panel_access = 1,
+             table_permissions = excluded.table_permissions,
+             folder_permissions = excluded.folder_permissions`,
+          [role, wildcard, wildcard],
+        );
 
-      // Ensure a known admin user. The upsert repairs role/password for an existing username;
-      // use `INSERT OR IGNORE` if you only want to create the account when it is missing.
-      const passwordHash = await hashPassword('replace-with-a-strong-password');
-      await ctx.sql.run(
-        `INSERT INTO _cms_users (username, email, password_hash, role)
-         VALUES (?, NULL, ?, ?)
-         ON CONFLICT(username) DO UPDATE SET
-           role = excluded.role,
-           password_hash = excluded.password_hash`,
-        ['admin', passwordHash, role],
-      );
+        // Ensure a known admin user. Read the password from a Worker secret (`env` is
+        // captured by the resolver closure); never hardcode a real production password.
+        // The upsert repairs role/password for an existing username; use `INSERT OR IGNORE`
+        // if you only want to create the account when it is missing.
+        if (env.CMS_ADMIN_PASSWORD === undefined) {
+          throw new Error('CMS_ADMIN_PASSWORD secret is required');
+        }
+        const passwordHash = await hashPassword(env.CMS_ADMIN_PASSWORD);
+        await sql.run(
+          `INSERT INTO _cms_users (username, email, password_hash, role)
+           VALUES (?, NULL, ?, ?)
+           ON CONFLICT(username) DO UPDATE SET
+             role = excluded.role,
+             password_hash = excluded.password_hash`,
+          ['admin', passwordHash, role],
+        );
+      },
     },
   ],
 }));
@@ -787,9 +804,11 @@ Notes:
   `panel_access = 1` on that role (included in the upsert above).
 - Admin password reset is a normal user `PATCH` with the virtual `password` field (§4.2).
   There is no email-based forgot/reset-password flow.
-- `ctx.sql` is the trusted raw driver escape hatch: it bypasses RBAC, hooks, and caches. Running
-  this in `onStartup` before any request is served is safe. Edits made later directly via SQL
-  are subject to the normal TTL-based cache staleness (§9).
+- `ctx.input.sql` is the trusted raw driver escape hatch: it bypasses RBAC, hooks, and caches.
+  Running this in a `lifecycle.startup` `before` hook before any request is served is safe.
+  Edits made later directly via SQL are subject to the normal TTL-based cache staleness (§9).
+  A `lifecycle.startup` throw triggers `error` hooks and resets the gate so the next request
+  retries.
 - Alternatively set `seedAdminUser: { username, password }` in config. It seeds that user with
   `role = adminRole` only when `_cms_users` is empty during `migrate()`.
 - Never hardcode a real production password in source, read it from a secret/env var.
@@ -842,12 +861,13 @@ Query parameters:
 | `sort` | `col,-other` | Comma-separated, leading `-` means descending. |
 | `limit` | integer ≥ 0 | Default `50`, clamped to `maxLimit` (`200`). |
 | `offset` | integer ≥ 0 | Default `0`. |
-| `aggregate` | `count` (comma-separated tokens, currently only `count`) | Optional. When present adds `meta.aggregates.count`: total rows matching the effective `filter` (ignores `select`/`sort`/`limit`/`offset`, shares `beforeQuery` hook filter and cache invalidation). Absent/empty → no `meta.aggregates`. Unknown or duplicate tokens → `400 VALIDATION`. |
+| `aggregate` | `count` (comma-separated tokens, currently only `count`) | Optional. When present adds `meta.aggregates.count`: total rows matching the effective `filter` (ignores `select`/`sort`/`limit`/`offset`, shares the `rows.select` before-hook filter and cache invalidation). Absent/empty → no `meta.aggregates`. Unknown or duplicate tokens → `400 VALIDATION`. |
 
 `aggregate=count` is the supported row-total primitive: it runs alongside the page query,
-respects RBAC `read` and the post-hook filter, costs one extra cached count query, and the
-page cache/aggregate cache are both keyed by the table version so writes and DDL invalidate
-them. Offset past the last row still returns the true total with `data: []`.
+respects RBAC `read` and the `rows.select` before-hook filter, costs one extra cached count
+query, and the page cache/aggregate cache are both keyed by the table version so writes and DDL
+invalidate them. Offset past the last row still returns the true total with `data: []`.
+`after` hooks receive rows only; they do not change `meta.aggregates.count`.
 
 Unknown query parameters are ignored. Remember to URL-encode the `filter` value:
 
@@ -911,10 +931,13 @@ price < 9.99 && in_stock == true
 - **Logout** clears the cookie with the same `Secure` decision as login (`Secure` iff the
   request URL is `https:`). Because sessions are stateless there is no revocation list. A
   copied token stays valid until `exp`. Rotate `secret` to invalidate every session.
-- **`hooks.authenticate`** replaces cookie resolution entirely (see §7). Inside `fetch`, an
-  `HttpError` thrown by `authenticate` (or during caller resolution) becomes the normal JSON
-  error envelope, non-`HttpError` failures become `500 INTERNAL` (`"Internal error"`). `fetch`
-  rejects only on wiring/config errors and startup-gate failures.
+- **`auth.authenticate` hooks** can replace or augment cookie resolution (see §7). A `before`
+  hook sets `ctx.input.caller` to a `Caller` (short-circuit success) or `null` (short-circuit
+  anonymous); leaving it `undefined` falls through to cookie/anonymous resolution. An `after`
+  hook may replace `ctx.result` (`Caller | null`). Inside `fetch`, an `HttpError` thrown by an
+  `auth.authenticate` hook (or during caller resolution) becomes the normal JSON error
+  envelope, non-`HttpError` failures become `500 INTERNAL` (`"Internal error"`). `fetch` rejects
+  only on wiring/config errors and startup-gate failures.
 - **Built-in system-table rules** (hooks on `/items/_cms_users` and `/items/_cms_roles`,
   table-name matching is case-insensitive, so `_CMS_USERS` behaves identically):
   - Cannot delete the public role `''` or `adminRole` (`409 CONFLICT`).
@@ -923,14 +946,16 @@ price < 9.99 && in_stock == true
     on write. Invalid JSON/shape → `400`.
   - `panel_access` accepts `0`/`1`/boolean (and string `'0'`/`'1'`) and is stored as `0`/`1`.
     Invalid values → `400`, setting it to `1` on the public role `''` → `400`.
-  - `role` on users (and role overrides from `onLogin`/`onCreateUser`) must exist in
-    `_cms_roles` (`400` on unknown role).
+  - `role` on users must exist in `_cms_roles` (`400` on unknown role). The final
+    `auth.login` result role (after user `after` hooks mutate `ctx.result.role`) is validated
+    by a built-in system `after` hook. User-creation policy (e.g. default role for new
+    accounts) is a `rows.insert` `before` hook matched on `_cms_users` (§7).
   - `password_hash` is never returned, selectable, sortable, filterable, or accepted in values.
     `password` is a virtual write field (≥ 8 chars) hashed into `password_hash`.
   - **No lockout guards**: deleting the last user whose role is `adminRole` and stripping
-    `adminRole` wildcard permissions / `panel_access` are both allowed by design. Recovery is an
-    `onStartup` hook using `hashPassword` + `ctx.sql` (§4.4) or `seedAdminUser` when
-    `_cms_users` is empty.
+    `adminRole` wildcard permissions / `panel_access` are both allowed by design. Recovery is a
+    `lifecycle.startup` hook using `hashPassword` + `ctx.input.sql` (§4.4) or `seedAdminUser`
+    when `_cms_users` is empty.
   - **No self-service reset**: there is no forgot-password endpoint, reset token, or mailer
     hook. Users change their own password via `POST /auth/password`, admins reset a password by
     `PATCH /items/_cms_users/:username` with `{ "password": "..." }`.
@@ -939,200 +964,429 @@ price < 9.99 && in_stock == true
 
 ## 7. Hooks
 
-`Hooks` type (all optional):
+`CmsConfig.hooks` is an array of event-based hooks:
 
 ```ts
-type Hooks = {
-  authenticate?: (req: Request) => Promise<Caller | null>;
-  onLogin?: (ctx: { user: UserRow; request: Request }) => Promise<{ role?: string } | void> | { role?: string } | void;
-  onCreateUser?: (ctx: { user: { username: string; email: string | null; role: string }; request?: Request })
-    => Promise<{ role?: string } | void> | { role?: string } | void;
-  beforeQuery?: (ctx: BeforeQueryCtx) => Promise<void> | void;
-  afterRead?: (ctx: AfterReadCtx) => Promise<Row[] | void> | Row[] | void;
-  afterWrite?: (ctx: AfterWriteCtx) => Promise<Row | null | void> | Row | null | void;
-  onFileAccess?: (ctx: FileAccessCtx) => Promise<void> | void;
+type HookEvent =
+  | 'auth.authenticate' | 'auth.login' | 'auth.logout' | 'auth.password'
+  | 'rows.select' | 'rows.insert' | 'rows.update' | 'rows.delete'
+  | 'files.read' | 'files.list' | 'files.write' | 'files.delete' | 'files.move'
+  | 'schema.createTable' | 'schema.dropTable' | 'schema.addColumn'
+  | 'schema.dropColumn' | 'schema.createIndex' | 'schema.dropIndex'
+  | 'lifecycle.startup';
+
+type HookDomain = 'auth' | 'rows' | 'files' | 'schema' | 'lifecycle';
+type HookEventPattern = HookEvent | `${HookDomain}.*` | '*';
+
+type CallCtx = {
+  caller: Caller;
+  request?: Request;
+  skipHooks?: boolean; // default false
 };
+
+type HookFor<P extends HookEventPattern> = {
+  event: P;
+  match?: (ctx: MatchCtx) => boolean; // sync, read-only snapshot, evaluated once
+  before?: (ctx: BeforeCtx) => Promise<void> | void;
+  after?: (ctx: AfterCtx) => Promise<void> | void;
+  error?: (ctx: ErrorCtx) => Promise<void> | void;
+};
+type Hook = /* discriminated union of exact events, `<domain>.*`, and `*` */;
 ```
+
+- **Patterns**: exact event names, known-domain wildcards (`auth.*`, `rows.*`, `files.*`,
+  `schema.*`, `lifecycle.*`), or `*`. No suffix or arbitrary globs, and patterns do not assign
+  priority. Invalid patterns or non-function `match`/phase fields fail fast with a plain `Error`
+  when the wiring is created. All matching hooks run in registration order.
+- **Contexts**: `ctx.event` is the event literal; `ctx.input` is the mutable event input;
+  `ctx.caller` / `ctx.request` are present where the event catalog has them. Domain wildcards
+  produce a union context discriminated by `ctx.event`; fields common to the domain (e.g.
+  `ctx.input.table` for `rows.*`) are directly usable. `match` receives a read-only snapshot
+  (`{ event, input, ...meta }`) with no service handles.
+- **Service handles**: every `before`/`after`/`error` context exposes the live service
+  instances: `ctx.rows` (`RowsService`), `ctx.files` (`FileService`), and `ctx.schema`
+  (`SchemaService`). There is no wrapper/facade API and no options-bag type: hooks call
+  services explicitly with a `CallCtx`.
 
 ```ts
-type BeforeQueryCtx = {
-  action: 'select' | 'insert' | 'update' | 'delete';
-  table: string;
-  query: SelectQuery | null;              // mutable, select only
-  values: Record<string, unknown> | null; // mutable, insert/update
-  pk: unknown;                            // update/delete
-  caller: Caller;
-  request?: Request;
-};
-
-type FileAccessCtx = {
-  op: 'read' | 'write' | 'delete' | 'list' | 'move';
-  key?: string;       // object key (for move: the source key)
-  to?: string;        // destination key for move
-  prefix?: string;    // normalized dir prefix for list
-  caller: Caller;
-  request?: Request;
-};
+// Example: nested service call from a hook with an explicit CallCtx.
+await ctx.rows.insert(
+  'audit_log',
+  { action: 'files.write', actor: ctx.caller.username ?? 'anonymous', detail: ctx.result.key },
+  { caller: ctx.caller, request: ctx.request, skipHooks: true },
+);
 ```
 
-### 7.1 Ordering semantics
+- **`skipHooks: true`** suppresses all hook dispatch (built-in system hooks and user hooks) for
+  that nested service call. RBAC, structural validation, schema lookup, cache updates, and
+  version bumps still run. Omitting `skipHooks` keeps normal hook dispatch, so avoid unbounded
+  recursion with `skipHooks: true` or a `match` guard. To act as a different caller, construct
+  `CallCtx.caller` explicitly with that `Caller`.
+- **`CmsClient`** (`cms.connect` / `admin` / `as` / `asUser`) remains the caller-bound
+  convenience API for worker code; hooks use the service handles with explicit `CallCtx`.
 
-- `authenticate`, `onLogin`, `onCreateUser`: the user's hook is used (first defined wins in
-  composition).
-- `beforeQuery`: runs **forward**, with built-in system hooks first (for `_cms_*` tables), then
-  your hook. Mutations to `ctx.query` / `ctx.values` are visible to the next hook and to the
-  compiler.
-- `afterRead` / `afterWrite`: run **reverse**, with your hook first, then the built-in system
-  hooks (so system stripping/redaction happens last). Returned values thread through. Returning
-  `undefined` keeps the current (possibly mutated) value.
-- `onFileAccess`: runs after the RBAC folder check, before the blob operation. Throw
-  `HttpError` to deny. Object-mode `POST /files/move` calls it once with `{ op: 'move', key:
-  from, to, caller, request }` before any R2 read/copy/delete. Folder-mode `POST /files/move`
-  calls it once per source object (`{ op: 'move', key: sourceKey, to: destinationKey, ... }`)
-  before any writes, and `POST /files/delete` calls `{ op: 'delete', key, ... }` once per key
-  before any deletion, throwing in either preflight aborts the whole batch with no writes. A role
-  with `panel_access = 1` does not bypass these hooks. Hooks apply equally to panel requests.
-- `onStartup`: array of hooks run sequentially after system migration.
+### 7.1 Config placement and ordering
+
+- Because the config resolver receives `env`, define hook objects **inside**
+  `createCms((env) => ({ ... hooks: [...] }))` so they can close over Worker bindings and
+  secrets (for example `env.CMS_SERVICE_TOKEN` or `env.CMS_ADMIN_PASSWORD`). Hooks are plain
+  worker code (trusted): the framework does not freeze or re-authorize input fields after
+  `before` mutations.
 - Hooks apply to **all** callers, including `cms.admin` / `cms.as` / `cms.asUser` /
-  `cms.connect` / `fetch({ caller })`. Use `ctx.caller.system` and `ctx.caller.username` to
-  scope logic.
-- Because the config resolver runs once per isolate with `env`, hooks can close over `env`,
-  drivers, or other config-time values (e.g. a separate app database binding or service
-  helper).
-- The query cache stores rows **before** `afterRead`. When an `afterRead` hook exists, rows
-  are deep-cloned before the hook runs so hooks never mutate cached entries.
+  `cms.connect` / `fetch({ caller })`; use `ctx.caller.system` / `ctx.caller.username` to scope
+  logic. A role with `panel_access = 1` does not bypass hooks; hooks apply equally to panel
+  requests.
+- Built-in system hooks are registered before user hooks. `before` phases run **forward**:
+  system hooks then user hooks in registration order; later `before` hooks see earlier
+  mutations. `after` and `error` phases run **reverse**: user hooks in reverse registration
+  order, then system hooks in reverse order. Exact and wildcard patterns follow the same
+  ordering rules.
+- `match` is synchronous and evaluated once per hook against a read-only pre-operation
+  snapshot; a thrown `match` propagates before any phase runs, and the matched set is not
+  re-evaluated after `before` mutations.
+- `before` mutates `ctx.input` and may throw `HttpError` to deny (the operation does not run,
+  `after` does not run, `error` hooks do run). All phases are sequential/awaited.
+- The operation runs with the final mutated input; structural validation and schema/path/spec
+  resolution use final input. Retargeting in `before` is trusted and RBAC is **not** re-run for
+  the retargeted table/path/spec after the initial authorization.
+- `after` hooks run on the resolved operation result (including `null`/`false` resolved
+  results) in reverse order and return `void`; they mutate `ctx.result` in place, and later
+  `after` hooks see earlier mutations. A throw in `after` skips remaining `after` hooks,
+  triggers `error` hooks, and fails the response, but cannot undo committed work.
+- `error` hooks are observers: they run in reverse order when `before`, the operation, or
+  `after` throws. Each error handler is awaited in a try/catch and its own errors are swallowed.
+  `ctx.error` and `ctx.phase` (`'before' | 'operation' | 'after'`) describe the failure;
+  `ctx.result` is present when `phase === 'after'`. The original error always propagates
+  unchanged; mutating `ctx.error`/`ctx.result` in an error hook does not alter it.
 
-### 7.2 Examples
+### 7.2 Event catalog
+
+**Auth events**
+
+| Event | Meta | Input | Result |
+|---|---|---|---|
+| `auth.authenticate` | `{ request }` (no caller yet) | `{ caller?: Caller \| null }` short-circuit | `Caller \| null` |
+| `auth.login` | `{ request?; caller? }` (pre-login requester) | `{ identifier }` | `{ user: UserRow; role: string }` |
+| `auth.logout` | `{ caller; request? }` | `{}` | `void` |
+| `auth.password` | `{ caller?; request? }` | `{ username; newPassword }` | `void` |
+
+- `auth.authenticate` is dispatched before cookie/anonymous resolution. A `before` hook that
+  sets `ctx.input.caller` to a `Caller` short-circuits success; `null` short-circuits anonymous
+  (public role `''` permissions); leaving it `undefined` resolves the `cms_session` cookie or
+  anonymous. An `after` hook may replace `ctx.result` (`Caller | null`); a final `null` is
+  finalized to anonymous. Explicit `fetch(req, env, { caller })` / programmatic callers bypass
+  this event.
+- `auth.login`: the password is never exposed in the hook context. `ctx.input.identifier` is
+  mutable and the operation uses the final identifier. Bad credentials throw
+  `HttpError(401, 'UNAUTHENTICATED', 'Invalid credentials')` inside the operation, so `error`
+  hooks observe failed logins. The success result is mutable: `after` may adjust
+  `ctx.result.role` and/or `ctx.result.user`. A built-in system `after` hook validates that the
+  final `result.role` is a string and exists in `_cms_roles` (`400 VALIDATION`).
+- `auth.logout` is dispatched around cookie clearing in `POST /auth/logout`; `before` may deny,
+  and `after` cannot alter response headers via its result.
+- `auth.password`: `AuthSystem.changePassword(username, currentPassword, newPassword, ctx)`
+  takes `CallCtx` explicitly (the route passes caller/request). The current password is never
+  exposed in the context; `ctx.input.username` and `ctx.input.newPassword` are mutable and the
+  operation uses the final values. Current-password verification uses the route-supplied
+  `currentPassword`. An `after` throw fails the response but cannot undo the already-updated
+  password.
+
+**Row events** (meta: `{ caller; request? }`)
+
+| Event | Input | Result |
+|---|---|---|
+| `rows.select` | `{ table; query: SelectQuery }` | `Row[]` |
+| `rows.insert` | `{ table; values: Row }` | `Row` |
+| `rows.update` | `{ table; pk; values: Row }` | `Row \| null` |
+| `rows.delete` | `{ table; pk }` | `boolean` |
+
+- Dispatch happens inside `RowsService` after the initial schema lookup and table RBAC check
+  on the requested table. All input fields are mutable, including `table`, `pk`, `values`, and
+  `query`. If `before` retargets the table, the operation re-resolves the schema for the final
+  table, validates/compiles with final input, and uses the final canonical table name for cache
+  keys and version bumps; retargeting is trusted and not re-authorized.
+- `rows.select` covers query, list, get, item GET, and aggregate selects. An aggregate request
+  emits one `rows.select` event: `before` changes affect both rows and aggregates; `after`
+  changes affect rows only, not `meta.aggregates.count`.
+- The query cache stores rows **before** `after` hooks. When any matched hook has an `after`
+  phase, rows are deep-cloned before `after` so hooks never mutate cached entries; otherwise no
+  clone occurs.
+- Driver constraint errors are mapped inside the operation (`UNIQUE` → `409 CONFLICT`,
+  `NOT NULL` → `400 VALIDATION`) before `error` hooks run.
+- Writes bump table versions before `after` hooks. An `after` throw fails the response but
+  cannot undo committed work. Resolved `rows.update => null` and `rows.delete => false` are not
+  errors: `after` runs with that result and `error` does not run; a route-level 404 after that
+  is outside hooks.
+
+**File events** (meta: `{ caller; request? }`)
+
+| Event | Input | Result |
+|---|---|---|
+| `files.read` | `{ key; kind: 'head' \| 'get'; range?: { offset; length } }` | `BlobMeta \| BlobObject \| null` |
+| `files.list` | `{ prefix; cursor?; limit?; includeHidden? }` | `{ entries: FileEntry[]; cursor: string \| null }` |
+| `files.write` | `{ key; meta: { contentType?; custom? } }` | `BlobMeta` |
+| `files.delete` | `{ key }` | `boolean` |
+| `files.move` | `{ from; to; overwrite? }` | `BlobMeta` |
+
+- Dispatch happens after initial path normalization/validation and folder RBAC on the requested
+  path, before the blob operation. If `before` mutates `key`/`from`/`to`/`prefix`, final paths
+  are structurally normalized/validated before the blob operation; folder RBAC is not re-run
+  for trusted hook retargeting.
+- The request body stream is not exposed to `files.write` hooks. Conditional `PUT`
+  preconditions run inside the operation after `before` hooks, so `412 PRECONDITION_FAILED`
+  failures are visible to `error` hooks.
+- Batch operations (`FileService.deleteKeys`, `deletePrefix`, `movePrefix`) emit one event
+  occurrence per key/plan:
+  1. Normalize paths and run initial per-key RBAC preflight.
+  2. Prepare every event occurrence and run **all** `before` phases before any mutation.
+  3. Normalize/validate final mutated paths and perform conflict preflight on final
+     destinations.
+  4. Execute sequentially; for each item run the operation plus `after` / `error`.
+  - A preflight `before` throw aborts the whole batch with no writes (the failing item's
+    `error` hooks run).
+  - A per-item `after` throw is recorded as that item's failed entry (committed work cannot be
+    undone).
+  - Resolved `files.delete => false` and `files.read => null` run `after` with that value, not
+    `error`. Route-level 404/416 responses after the service resolves are outside hook error
+    phases.
+
+**Schema events** (meta: `{ caller; request? }`)
+
+| Event | Input | Result | RBAC before hooks |
+|---|---|---|---|
+| `schema.createTable` | `{ spec: TableSpec }` | `TableSchema` | `write` on requested `spec.name` |
+| `schema.dropTable` | `{ table }` | `void` | `delete` on requested table |
+| `schema.addColumn` | `{ table; column: ColumnSpec }` | `TableSchema` | `write` on requested table |
+| `schema.dropColumn` | `{ table; column }` | `TableSchema` | `delete` on requested table |
+| `schema.createIndex` | `{ table; index: IndexSpec }` | `TableSchema` | `write` on requested table |
+| `schema.dropIndex` | `{ table; index }` | `TableSchema` | `delete` on requested table |
+
+- DDL mutation methods live on `SchemaService` and take a required `CallCtx`:
+
+```ts
+createTable(spec: TableSpec, ctx: CallCtx): Promise<TableSchema>;
+dropTable(name: string, ctx: CallCtx): Promise<void>;
+addColumn(table: string, column: ColumnSpec, ctx: CallCtx): Promise<TableSchema>;
+dropColumn(table: string, column: string, ctx: CallCtx): Promise<TableSchema>;
+createIndex(table: string, index: IndexSpec, ctx: CallCtx): Promise<TableSchema>;
+dropIndex(table: string, index: string, ctx: CallCtx): Promise<TableSchema>;
+```
+
+- `SchemaService` owns both DDL RBAC and hook dispatch. Initial identifier/system-table
+  validation and RBAC run before hook dispatch. All input is mutable; `before` may retarget
+  table/spec/column/index. Final structural validation (identifier syntax, system-table
+  restrictions, spec normalization) runs on final input; RBAC is not re-run for hook
+  retargeting. `createTable` best-effort rollback completes before throwing so `error` hooks
+  observe failure after rollback.
+- HTTP `/tables` routes parse bodies and call `SchemaService` with `CallCtx`; DDL RBAC is not
+  duplicated in the routes. `ensureSchema(specs)` is system-level startup/auto-migration with
+  no `CallCtx`, no RBAC, and no `schema.*` events.
+
+**Lifecycle event**
+
+| Event | Base meta | Input | Result |
+|---|---|---|---|
+| `lifecycle.startup` | none | `StartupCtx` = `{ sql; blob; config; ensureSchema }` | `void` |
+
+- The startup gate runs system migration first, then dispatches `lifecycle.startup`. `before`
+  hooks are the startup work, sequential in declaration order with one shared input object.
+  `after` hooks run in reverse after all `before` hooks complete.
+- A `before`/`after` throw triggers `error` hooks and rejects/resets the startup gate for retry
+  (preserving memoization/retry semantics). `cms.migrate(env)` runs system migration only and
+  never dispatches `lifecycle.startup`. `ensureSchema` during startup does not emit `schema.*`
+  events.
+
+### 7.3 Built-in system hooks
+
+Built-in hooks are internal `Hook[]` values returned by `createSystemHooks({ sql, adminRole })`
+and registered before user hooks. Table matching is case-insensitive (`_CMS_USERS` behaves like
+`_cms_users`):
+
+- `_cms_users`:
+  - `rows.select` `before`: reject `password_hash` in select/sort/filter; rewrite
+    `select: null` to the public columns.
+  - `rows.select` `after`: strip `password_hash` from result rows.
+  - `rows.insert` / `rows.update` `before`: username/email/role/password validation,
+    virtual-password hashing, default public role behavior, `password_hash` rejection.
+  - `rows.insert` / `rows.update` `after`: strip `password_hash` from returned row(s).
+- `_cms_roles`:
+  - `rows.insert` / `rows.update` `before`: role name validation, permission JSON
+    validation/canonicalization, `panel_access` validation, public-role panel restriction.
+  - `rows.delete` `before`: block deleting the public role, `adminRole`, or a role in use.
+- `auth.login` `after`: validate the final `ctx.result.role` is a string and exists in
+  `_cms_roles` (`400 VALIDATION`).
+
+User-creation policy is a user hook: `rows.insert` + `match: ctx =>
+ctx.input.table.toLowerCase() === '_cms_users'` + `before`. System `before` hooks run first, so
+the user hook mutates values after built-in validation (trusted worker-authority model).
+
+### 7.4 Examples
 
 ```ts
 import { createCms, HttpError } from '@ikan/cms';
-import type { FilterExpr, Hooks } from '@ikan/cms';
+import type { FilterExpr } from '@ikan/cms';
 
-const hooks: Hooks = {
-  // Replace cookie auth with your own scheme. Return null to fall back to anonymous
-  // (which gets the public role '' permissions). The returned Caller can set `panel: true`
-  // if this caller should be allowed to render the admin panel UI (absent/false otherwise).
-  async authenticate(req) {
-    const auth = req.headers.get('authorization');
-    if (auth !== 'Bearer service-token') return null;
-    return {
-      username: 'service-bot',
-      role: 'service',
-      system: false,
-      panel: false,
-      permissions: { tables: { posts: ['read'] }, folders: {} },
-    };
-  },
-
-  // Row-level read scope: inject an AST filter; force ownership on writes; deny a table.
-  beforeQuery(ctx) {
-    if (ctx.table === 'secrets' && !ctx.caller.system) {
-      throw new HttpError(403, 'FORBIDDEN', 'no access to secrets');
-    }
-    if (ctx.table !== 'posts' || ctx.caller.system) return;
-
-    if (ctx.action === 'select' && ctx.query !== null) {
-      const owner: FilterExpr = {
-        kind: 'cmp',
-        column: 'owner',
-        op: '==',
-        value: ctx.caller.username ?? '',
-      };
-      ctx.query.filter =
-        ctx.query.filter === null
-          ? owner
-          : { kind: 'and', left: ctx.query.filter, right: owner };
-    }
-    if ((ctx.action === 'insert' || ctx.action === 'update') && ctx.values !== null) {
-      ctx.values.owner = ctx.caller.username ?? '';
-    }
-  },
-
-  // Strip internal fields from every read result (runs before the system hooks).
-  afterRead(ctx) {
-    if (ctx.table !== 'posts') return;
-    for (const row of ctx.rows) {
-      delete row.internal_notes;
-    }
-  },
-
-  // Inspect or adjust a written row; returning null for a delete is allowed.
-  afterWrite(ctx) {
-    if (ctx.table === 'posts' && ctx.result !== null) {
-      ctx.result.touched = true;
-    }
-  },
-
-  // Observe or deny blob operations after the folder permission check.
-  onFileAccess(ctx) {
-    if (ctx.op === 'write' && ctx.key !== undefined && ctx.key.endsWith('.exe')) {
-      throw new HttpError(400, 'VALIDATION', 'executables are not allowed');
-    }
-    if (ctx.op === 'list' && ctx.prefix === 'private/' && !ctx.caller.system) {
-      throw new HttpError(403, 'FORBIDDEN', 'private folder');
-    }
-  },
-
-  // Choose the role stored in the session cookie at login. The role must exist in _cms_roles.
-  onLogin({ user }) {
-    if (user.username === 'owner') return { role: 'admin' };
-  },
-
-  // Choose/override the role for newly created users (e.g. self-signup defaults).
-  onCreateUser({ user }) {
-    if (user.role === '') return { role: 'viewer' };
-  },
-};
-```
-
-Startup hook with idempotent schema and seeds:
-
-```ts
 const cms = createCms<Env>((env) => ({
+  basePath: env.CMS_BASE_PATH ?? '/admin',
+  adminRole: env.CMS_ADMIN_ROLE ?? 'admin',
+  sessionTtlSec: 4 * 60 * 60,
+  secret: env.CMS_SECRET,
   sql: d1Driver(env.DB),
   blob: r2Store(env.MEDIA),
-  secret: env.CMS_SECRET,
-  hooks,
-  onStartup: [
-    async ({ ensureSchema, sql }) => {
-      // System tables (_cms_roles/_cms_users) are migrated first; user specs cannot use _cms_*.
-      await ensureSchema([
-        {
-          name: 'posts',
-          columns: [
-            { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
-            { name: 'title', type: 'TEXT', notNull: true },
-            { name: 'body', type: 'TEXT' },
-            { name: 'owner', type: 'TEXT', default: '' },
-            { name: 'published', type: 'BOOLEAN', default: false },
-            { name: 'created_at', type: 'DATETIME', default: 'CURRENT_TIMESTAMP' },
-          ],
-          indexes: [{ columns: ['published'] }, { columns: ['owner'] }],
-        },
-      ]);
+  assets: panelAssets,
 
-      // Idempotent seed: only insert when the table is empty.
-      const rows = await sql.all<{ n: number | string }>('SELECT count(*) AS n FROM posts');
-      if (Number(rows[0]?.n ?? 0) === 0) {
-        await sql.run('INSERT INTO posts (title, body, owner) VALUES (?, ?, ?)', [
-          'Welcome',
-          'Seeded by onStartup.',
-          'system',
+  // Hooks are defined inside the resolver to close over Worker env/secrets.
+  hooks: [
+    // Custom Bearer auth: set ctx.input.caller to accept or null to force anonymous;
+    // leaving it undefined falls through to cookie resolution.
+    {
+      event: 'auth.authenticate',
+      before(ctx) {
+        const header = ctx.request.headers.get('authorization');
+        if (header === null) return;
+        const expected = env.CMS_SERVICE_TOKEN;
+        if (expected === undefined || header !== `Bearer ${expected}`) {
+          ctx.input.caller = null;
+          return;
+        }
+        ctx.input.caller = {
+          username: 'service-bot',
+          role: 'service',
+          system: false,
+          panel: false,
+          permissions: { tables: { posts: ['read'] }, folders: {} },
+        };
+      },
+    },
+
+    // Row-level read scope: inject an AST filter; force ownership on writes; deny a table.
+    {
+      event: 'rows.select',
+      before(ctx) {
+        if (ctx.input.table === 'secrets' && !ctx.caller.system) {
+          throw new HttpError(403, 'FORBIDDEN', 'no access to secrets');
+        }
+        if (ctx.input.table !== 'posts' || ctx.caller.system) return;
+        const owner: FilterExpr = {
+          kind: 'cmp',
+          column: 'owner',
+          op: '==',
+          value: ctx.caller.username ?? '',
+        };
+        ctx.input.query.filter =
+          ctx.input.query.filter === null
+            ? owner
+            : { kind: 'and', left: ctx.input.query.filter, right: owner };
+      },
+    },
+    {
+      event: 'rows.insert',
+      before(ctx) {
+        if (ctx.input.table === 'posts' && !ctx.caller.system) {
+          ctx.input.values.owner = ctx.caller.username ?? '';
+        }
+      },
+    },
+
+    // after hooks mutate ctx.result in place (rows are cloned before after when present).
+    {
+      event: 'rows.select',
+      after(ctx) {
+        if (ctx.input.table !== 'posts') return;
+        for (const row of ctx.result) delete row.internal_notes;
+      },
+    },
+
+    // File before hooks deny by throwing; this replaces the old catch-all file-access hook
+    // with event-specific hooks (files.read/list/write/delete/move).
+    {
+      event: 'files.write',
+      before(ctx) {
+        if (ctx.input.key.endsWith('.exe')) {
+          throw new HttpError(400, 'VALIDATION', 'executables are not allowed');
+        }
+      },
+      // Nested service call with explicit CallCtx; skipHooks avoids re-entering hooks while
+      // RBAC/validation/cache/version bumps still run.
+      async after(ctx) {
+        await ctx.rows.insert(
+          'audit_log',
+          { action: 'files.write', actor: ctx.caller.username ?? 'anonymous', detail: ctx.result.key },
+          { caller: ctx.caller, request: ctx.request, skipHooks: true },
+        );
+      },
+    },
+    {
+      event: 'files.list',
+      before(ctx) {
+        if (ctx.input.prefix === 'private/' && !ctx.caller.system) {
+          throw new HttpError(403, 'FORBIDDEN', 'private folder');
+        }
+      },
+    },
+
+    // Login role override: mutate ctx.result.role in after; the built-in system after hook
+    // then validates that the final role exists in _cms_roles.
+    {
+      event: 'auth.login',
+      after(ctx) {
+        if (ctx.result.user.username === 'owner') ctx.result.role = 'admin';
+      },
+    },
+
+    // New-user policy (previously a dedicated config hook): rows.insert before on _cms_users.
+    {
+      event: 'rows.insert',
+      match: (ctx) => ctx.input.table.toLowerCase() === '_cms_users',
+      before(ctx) {
+        if (ctx.input.values.role === undefined || ctx.input.values.role === '') {
+          ctx.input.values.role = 'viewer';
+        }
+      },
+    },
+
+    // Startup hook with idempotent schema and seeds. System tables are already migrated;
+    // ensureSchema rejects _cms_* specs and emits no schema.* hook events.
+    {
+      event: 'lifecycle.startup',
+      async before(ctx) {
+        const { ensureSchema, sql } = ctx.input;
+        await ensureSchema([
+          {
+            name: 'posts',
+            columns: [
+              { name: 'id', type: 'INTEGER', primaryKey: true, autoIncrement: true },
+              { name: 'title', type: 'TEXT', notNull: true },
+              { name: 'body', type: 'TEXT' },
+              { name: 'owner', type: 'TEXT', default: '' },
+              { name: 'published', type: 'BOOLEAN', default: false },
+              { name: 'created_at', type: 'DATETIME', default: 'CURRENT_TIMESTAMP' },
+            ],
+            indexes: [{ columns: ['published'] }, { columns: ['owner'] }],
+          },
         ]);
-      }
+        const rows = await sql.all<{ n: number | string }>('SELECT count(*) AS n FROM posts');
+        if (Number(rows[0]?.n ?? 0) === 0) {
+          await sql.run('INSERT INTO posts (title, body, owner) VALUES (?, ?, ?)', [
+            'Welcome',
+            'Seeded by lifecycle.startup.',
+            'system',
+          ]);
+        }
+      },
     },
   ],
 }));
 ```
 
-`ensureSchema(specs)` creates missing tables, adds missing columns, and creates missing
-indexes. New columns that are `notNull` require a constant `default` (otherwise startup fails
-with `cannot auto-migrate <table>.<col>: NOT NULL column needs a constant DEFAULT`). It never
-drops or alters existing columns. A startup failure rejects the request and resets the gate.
-The next request retries system migration and all `onStartup` hooks. To guarantee a default
-admin, see the `hashPassword` + `ctx.sql` recipe in §4.4.
-
----
+**`ensureSchema` and startup retry**: `ctx.input.ensureSchema(specs)` creates missing tables,
+adds missing columns, and creates missing indexes. New columns that are `notNull` require a
+constant `default` (otherwise startup fails with `cannot auto-migrate <table>.<col>: NOT NULL
+column needs a constant DEFAULT`). It never drops or alters existing columns. A startup failure
+rejects the request and resets the gate; the next request retries system migration and all
+`lifecycle.startup` hooks. To guarantee a default admin, see the `hashPassword` +
+`ctx.input.sql` recipe in §4.4. See [`examples/cloudflare-worker.ts`](./examples/cloudflare-worker.ts)
+for a complete worker.
 
 ## 8. Storage model
 
@@ -1142,8 +1396,8 @@ Tables are plain SQLite/D1 tables with ordinary schemas. There is **no `_cms_met
 no migration bookkeeping, since the schema itself is the version. User tables (including
 `sqliteX`-prefixed names) are discoverable. Only internal `sqlite_*` tables are excluded.
 `_cms_*` system tables are accessible through `/items` and `/schema` subject to RBAC, `sqlite_*`
-tables are not addressable via `/items`, `/schema`, or DDL. Use the DDL endpoints or `onStartup`
-+ `ensureSchema` to define user structure.
+tables are not addressable via `/items`, `/schema`, or DDL. Use the DDL endpoints or a
+`lifecycle.startup` hook + `ctx.input.ensureSchema` to define user structure.
 
 Table identity is **canonical and case-insensitive**: the drivers resolve a requested name to
 the stored `sqlite_master.name` and return that stored name in `TableSchema.name`. Version
@@ -1230,7 +1484,7 @@ isolates or colos and are best-effort.
 
 | Cache | Defaults | Keying / invalidation |
 |---|---|---|
-| Query results | enabled, 8 MiB, TTL 15s | `q\|v1\|<table version>\|<sql>\|<params JSON>`, stores rows **before** `afterRead`, entries larger than `maxBytes` are not stored. |
+| Query results | enabled, 8 MiB, TTL 15s | `q\|v1\|<table version>\|<sql>\|<params JSON>`, stores rows **before** `rows.select` `after` hooks (cloned before `after` when any matched hook has one), entries larger than `maxBytes` are not stored. |
 | Aggregate counts | shares the query-results cache (same `maxBytes`/TTL) | `c\|v1\|<table version>\|<aggregate sql>\|<params JSON>`, entries hold `[{ n: count }]` and are invalidated by the same table-version bumps. |
 | Schema + table-name list | 2 MiB, TTL 60s | `s\|v1\|<table lowercased>\|<table version>`, invalidated on DDL and `invalidate(table)`. |
 | Role access (`panel_access` + permissions) | 256 KiB, TTL 60s | `p\|v1\|<_cms_roles version>\|<role>`. |
@@ -1249,8 +1503,8 @@ isolates or colos and are best-effort.
   record (`panel` flag + permissions) is cached per role for up to 60s (or until an in-isolate
   role write bumps the version).
 - **Aggregate cost**: `?aggregate=count` adds one count query per uncached distinct filter
-  (then cached like row queries). It respects the same `beforeQuery` hook filter and RBAC
-  read check as the row query.
+  (then cached like row queries). It respects the same `rows.select` `before` hook filter and
+  RBAC read check as the row query.
 - **D1 free tier**: D1 counts 50 queries per Worker invocation on the free plan, and
   `db.batch()` counts as **one** query. The engine's hot paths are batched: schema
   introspection is ≤ 2 batch calls for any number of tables, system migration is
@@ -1299,8 +1553,9 @@ Directory listing:
 Object routes:
 
 - `GET` responds with `Content-Type` (stored metadata or `application/octet-stream`),
-  `Content-Length`, quoted `ETag` (if provided by the store), `Accept-Ranges: bytes`, and
-  `Cache-Control: no-store`.
+  `Content-Length`, quoted `ETag` (if provided by the store) and `Accept-Ranges: bytes`. Binary
+  file responses do not set `Cache-Control`, so browsers and media elements can cache them and
+  revalidate with the ETag. JSON API responses still use `Cache-Control: no-store`.
 - `If-None-Match` matching the ETag → `304` with an empty body. `If-None-Match: *` matches
   any existing object even when the blob has no `etag`. Weak ETags (`W/"..."`) are ignored
   (not matched).
@@ -1309,9 +1564,9 @@ Object routes:
 - `PUT` streams `request.body` to the blob store and stores the `Content-Type` request header
   as object metadata, responds `200 {data: BlobMeta}`. (On R2, streamed puts need a known
   length, so send `Content-Length` for large uploads.)
-- **Conditional `PUT`**: after the folder `write` permission check and `onFileAccess`
-  (`op: 'write'`), before storing the body, the server checks preconditions with a best-effort
-  `head(key)`:
+- **Conditional `PUT`**: after the folder `write` permission check and the `files.write`
+  `before` hook, before storing the body, the server checks preconditions with a best-effort
+  `head(key)` (so `412` failures are visible to `error` hooks):
   - `If-None-Match: *` fails with `412 PRECONDITION_FAILED` if the object exists, succeeds
     when absent (other `If-None-Match` tokens are ignored/unsupported).
   - `If-Match` requires an existing object whose etag matches one comma-separated token
@@ -1359,8 +1614,10 @@ caller cannot read.
   VALIDATION`); optional boolean `overwrite` (default `false`). `limit`/`cursor` are rejected
   with `400 VALIDATION` in object mode.
 - Permissions: caller needs `read` **and** `delete` on `from`, plus `write` on `to` (same
-  folder-prefix rules as other file ops). The `onFileAccess` hook is invoked once with
-  `{ op: 'move', key: from, to, ... }` before any R2 operation, throwing `HttpError` denies.
+  folder-prefix rules as other file ops). The `files.move` `before` hook runs once with
+  `ctx.input` `{ from, to, overwrite? }` before any R2 operation; throwing `HttpError` denies.
+  Mutated `from`/`to` paths are re-normalized/validated; folder RBAC is not re-run for trusted
+  hook retargeting.
 - Source missing → `404 NOT_FOUND`. If `to` exists and `overwrite` is not `true` → `409
   CONFLICT` (source and destination untouched). `overwrite: true` replaces the destination.
 - Response `200 {data: BlobMeta}` with the destination metadata (`contentType` and custom
@@ -1392,12 +1649,14 @@ caller cannot read.
   `read` **and** `delete` on the source key and `write` on the mapped destination key
   (longest-prefix folder rules, including explicit deny entries). Any denial aborts the whole
   request page with `401` (anonymous) / `403` (authenticated) and **no writes**.
-- **Hook preflight**: `onFileAccess` is called once per object with `{ op: 'move', key:
-  sourceKey, to: destinationKey, caller, request }` before any write, throwing aborts the page
-  with no writes.
-- **Conflict preflight**: when `overwrite` is not `true`, the server checks each destination
-  with `head`, if any destination exists the request fails with `409 CONFLICT` and no files in
-  the page are moved (`overwrite: true` replaces conflicting destinations).
+- **Hook preflight**: one `files.move` event occurrence is prepared per object with
+  `{ from: sourceKey, to: destinationKey, overwrite? }`; **all** `before` hooks run before any
+  mutation, and a `before` throw aborts the whole page with no writes. Final mutated paths are
+  then normalized/validated and conflict-checked; folder RBAC is not re-run after hook
+  retargeting.
+- **Conflict preflight**: when `overwrite` is not `true`, the server checks each final
+  destination with `head`; if any destination exists the request fails with `409 CONFLICT` and
+  no files in the page are moved (`overwrite: true` replaces conflicting destinations).
 - **Pagination**: the server lists one page under `fromPrefix` (`limit`, `cursor`), `nextCursor`
   non-null means call again with the same `from`/`to` (and `limit`) and `cursor` to move more
   source objects. Continue until `nextCursor` is `null`.
@@ -1429,9 +1688,10 @@ contain **exactly one** of `keys` or `prefix` (both or neither → `400 VALIDATI
 - `keys` must be a non-empty array of non-empty strings (at most `1000` entries, bad/empty/too
   many → `400 VALIDATION`). Keys are normalized with key rules and duplicates are removed
   (preserving first-seen order). `limit`/`cursor` are rejected with `400 VALIDATION`.
-- **Preflight**: for every key, caller needs `delete` (longest-prefix folder rules) and
-  `onFileAccess` is called once with `{ op: 'delete', key, caller, request }` before any
-  deletion. Any denial → `401`/`403` and none of the keys are deleted.
+- **Preflight**: for every key, caller needs `delete` (longest-prefix folder rules) and one
+  `files.delete` event occurrence is prepared per key; all `before` hooks run before any
+  deletion (a throw aborts the whole batch with no writes). Final mutated keys are
+  re-normalized/validated. Any RBAC denial → `401`/`403` and none of the keys are deleted.
 - **Execution**: keys are deleted sequentially, best-effort. Response `200 {data: { deleted:
   string[], failed: [{key, code, message}], nextCursor: null }}`. Existing keys are listed in
   `deleted`, per-key failures are reported in `failed`. Note: the Cloudflare R2 adapter treats
@@ -1448,8 +1708,9 @@ contain **exactly one** of `keys` or `prefix` (both or neither → `400 VALIDATI
   `403`, zero R2 operations even for empty prefixes).
 - Recursively lists one page of keys under the prefix, **including hidden entries/dotfiles**
   (e.g. `.keep` markers), and there is no dotfile filtering on prefix delete.
-- **Preflight**: every key in the page requires `delete` and passes `onFileAccess`
-  (`op: 'delete'`) before any deletion, any denial aborts the page with no writes.
+- **Preflight**: every key in the page requires `delete` and all `files.delete` `before` hooks
+  run before any deletion; any denial or `before` throw aborts the page with no writes. Final
+  mutated keys are re-normalized/validated; folder RBAC is not re-run after hook retargeting.
 - **Execution / response**: same `{deleted, failed, nextCursor}` shape, `nextCursor` non-null
   means call again with the same `prefix` (and `limit`) plus `cursor` until it is `null`.
   Best-effort and non-atomic, partial failures are reported per key. Deletion is not undoable.
@@ -1604,8 +1865,8 @@ Routes are relative to `basePath`:
     written as stringified `table_permissions` / `folder_permissions` JSON through the items
     API, which validates/canonicalizes them.
   - Advisory banner notes there is **no lockout guard**: removing your own admin/panel access
-    or deleting roles may require recovery via an `onStartup` hook, `hashPassword`, or raw SQL
-    (§4.4).
+    or deleting roles may require recovery via a `lifecycle.startup` hook, `hashPassword`, or
+    raw SQL (§4.4).
 - **RBAC users** (`/rbac/users`): requires `read` on `_cms_users` to view the list/editor
   (`write` gates create/edit/password reset, `delete` gates delete, write-only roles use the
   API directly). List/create/edit/delete users, both RBAC screens and user/role pickers
@@ -1710,9 +1971,9 @@ hidden markers, validation, RBAC), conditional PUT, and `includeHidden=1`. Runti
   changes for a user take effect at next login/expiry. Cookie TTL defaults to 4h. Changing a
   password does not revoke existing sessions.
 - **No lockout guards**: the last admin user can be deleted and `adminRole` permissions /
-  `panel_access` can be edited/stripped by design, guarantee recovery via an `onStartup` hook
-  (§4.4) or `seedAdminUser` (only seeds when `_cms_users` is empty). Logged-in users can
-  change their own password via `/auth/password`.
+  `panel_access` can be edited/stripped by design, guarantee recovery via a
+  `lifecycle.startup` hook (§4.4) or `seedAdminUser` (only seeds when `_cms_users` is empty).
+  Logged-in users can change their own password via `/auth/password`.
 - **No forgot/reset password**: there is no forgot-password UI/endpoint, reset-token flow, or
   mailer hook. Change password is only available while authenticated (`POST /auth/password`).
   Admins reset other users via `PATCH /items/_cms_users/:username { password }`.
@@ -1756,7 +2017,8 @@ hidden markers, validation, RBAC), conditional PUT, and `includeHidden=1`. Runti
 See [`examples/cloudflare-worker.ts`](./examples/cloudflare-worker.ts) for a complete
 illustrative worker: loose `Env` typing (no `@cloudflare/workers-types` import), duration
 parsing for `CMS_SESSION_TTL`, config resolver importing `panelAssets` from `@ikan/cms/assets`
-and passing `assets: panelAssets`, `onStartup` with schema ensure, idempotent post seed, and
-idempotent default-admin ensure via `hashPassword` + `ctx.sql`, hooks, mounting ahead of the
-existing `env.ASSETS.fetch` app, and programmatic `cms.admin` usage. With that config the
+and passing `assets: panelAssets`, an array of event hooks defined inside the resolver (closing
+over `env` secrets), a `lifecycle.startup` `before` hook with schema ensure, idempotent post
+seed, and idempotent default-admin ensure via `hashPassword` + `ctx.input.sql`, mounting ahead of
+the existing `env.ASSETS.fetch` app, and programmatic `cms.admin` usage. With that config the
 admin panel is reachable at `basePath` (default `/admin`).

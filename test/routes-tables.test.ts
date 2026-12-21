@@ -52,7 +52,7 @@ function perms(tables: Record<string, Action[]>): RolePermissions {
   return { tables, folders: {} };
 }
 
-type CallOptions = {
+type RequestOptions = {
   json?: unknown;
   raw?: string;
   caller: Caller;
@@ -62,7 +62,7 @@ async function call(
   routes: RouteDef[],
   method: string,
   path: string,
-  opts: CallOptions,
+  opts: RequestOptions,
 ): Promise<Response> {
   const match = matchRoute(routes, method, path);
   assert.equal(match.kind, 'matched', `${method} ${path} should match a route`);

@@ -2,16 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFileRoutes } from '../src/http/routes/files.ts';
 import { createFileService } from '../src/files/service.ts';
+import { createHookRegistry } from '../src/core/hooks.ts';
 import { HttpError } from '../src/errors.ts';
 import { createMemoryBlob, fullPermissions, makeCaller } from './helpers/index.ts';
 import type { RequestContext, RouteDef } from '../src/http/router.ts';
 import { matchRoute } from '../src/http/router.ts';
 import type {
+  BeforeCtx,
   BlobMeta,
   BlobObject,
   BlobStore,
   Caller,
-  FileAccessCtx,
   FileEntry,
   RolePermissions,
 } from '../src/types.ts';
@@ -365,7 +366,7 @@ test('directory listing rejects malformed directory prefixes with VALIDATION', a
   await expectHttpError(listWildcard(routes, 'media//sub/', adminCaller), 400, 'VALIDATION');
 });
 
-test('GET object streams body with Content-Type/Content-Length/quoted ETag/Accept-Ranges/Cache-Control', async () => {
+test('GET object streams body with Content-Type/Content-Length/quoted ETag and Accept-Ranges', async () => {
   const { blob, routes } = makeSetup();
   const meta = await putText(blob, 'docs/hello.txt', 'hello world', 'text/plain');
   await blob.put('docs/raw.bin', new Uint8Array([0, 1, 2, 255]));
@@ -376,7 +377,7 @@ test('GET object streams body with Content-Type/Content-Length/quoted ETag/Accep
   assert.equal(res.headers.get('content-length'), '11');
   assert.equal(res.headers.get('etag'), `"${meta.etag}"`);
   assert.equal(res.headers.get('accept-ranges'), 'bytes');
-  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('cache-control'), null);
   assert.equal(await res.text(), 'hello world');
 
   const rawRes = await getObject(routes, 'docs/raw.bin', adminCaller);
@@ -384,7 +385,7 @@ test('GET object streams body with Content-Type/Content-Length/quoted ETag/Accep
   assert.equal(rawRes.headers.get('content-type'), 'application/octet-stream');
   assert.equal(rawRes.headers.get('content-length'), '4');
   assert.equal(rawRes.headers.get('accept-ranges'), 'bytes');
-  assert.equal(rawRes.headers.get('cache-control'), 'no-store');
+  assert.equal(rawRes.headers.get('cache-control'), null);
   assert.deepEqual(new Uint8Array(await rawRes.arrayBuffer()), new Uint8Array([0, 1, 2, 255]));
 });
 
@@ -436,7 +437,7 @@ test('If-None-Match: quoted/unquoted/list/wildcard tokens -> 304 and body cancel
     });
     assert.equal(res.status, 304, `expected 304 for ${value}`);
     assert.equal(res.headers.get('etag'), `"${etag}"`);
-    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('cache-control'), null);
     assert.equal(await res.text(), '');
     assert.equal(cancelled, true, 'body stream should be cancelled on 304');
   }
@@ -486,7 +487,7 @@ test('If-None-Match: * matches existing objects without ETag; non-star tokens ne
     });
     assert.equal(res.status, 304, `expected 304 for ${value}`);
     assert.equal(res.headers.get('etag'), null);
-    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('cache-control'), null);
     assert.equal(await res.text(), '');
   }
 
@@ -498,7 +499,7 @@ test('If-None-Match: * matches existing objects without ETag; non-star tokens ne
     assert.equal(res.status, 304, `expected 304 for range ${range}`);
     assert.equal(res.headers.get('etag'), null);
     assert.equal(res.headers.get('content-range'), null);
-    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('cache-control'), null);
     assert.equal(await res.text(), '');
   }
 
@@ -549,7 +550,7 @@ test('single Range requests: 206 with Content-Range/Content-Length/body (closed,
     assert.equal(res.headers.get('content-range'), c.contentRange);
     assert.equal(res.headers.get('etag'), `"${etag}"`);
     assert.equal(res.headers.get('accept-ranges'), 'bytes');
-    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('cache-control'), null);
     assert.equal(await res.text(), c.text);
   }
 
@@ -575,7 +576,7 @@ test('If-None-Match is evaluated before Range: matching ETag + Range/malformed R
     });
     assert.equal(res.status, 304, `range ${range}`);
     assert.equal(res.headers.get('etag'), `"${etag}"`);
-    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('cache-control'), null);
     assert.equal(await res.text(), '');
   }
 });
@@ -635,7 +636,7 @@ test('HEAD returns 200 headers with full size, ignores Range, null body; missing
   assert.equal(res.headers.get('content-length'), '10');
   assert.equal(res.headers.get('etag'), `"${etag}"`);
   assert.equal(res.headers.get('accept-ranges'), 'bytes');
-  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('cache-control'), null);
   assert.equal(await res.text(), '');
 
   const rangedHead = await invoke(
@@ -878,14 +879,19 @@ test('custom folder permissions restrict list/read/write/delete per prefix', asy
 
 test('callCtx passes caller and request to FileService hooks', async () => {
   const blob = createMemoryBlob();
-  const calls: FileAccessCtx[] = [];
+  const calls: BeforeCtx<'files.read'>[] = [];
   const files = createFileService({
     blob,
-    hooks: {
-      onFileAccess: (hookCtx) => {
-        calls.push(hookCtx);
-      },
-    },
+    hooks: createHookRegistry({
+      user: [
+        {
+          event: 'files.read',
+          before: (hookCtx) => {
+            calls.push(hookCtx);
+          },
+        },
+      ],
+    }),
   });
   const routes = createFileRoutes({ files });
   await putText(blob, 'hook/a.txt', 'x', 'text/plain');
@@ -899,8 +905,9 @@ test('callCtx passes caller and request to FileService hooks', async () => {
   assert.equal(res.status, 200);
   assert.equal(await res.text(), 'x');
   assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.op, 'read');
-  assert.equal(calls[0]!.key, 'hook/a.txt');
+  assert.equal(calls[0]!.event, 'files.read');
+  assert.equal(calls[0]!.input.kind, 'get');
+  assert.equal(calls[0]!.input.key, 'hook/a.txt');
   assert.equal(calls[0]!.caller, adminCaller);
   assert.equal(calls[0]!.request, ctx.request);
 });

@@ -2,6 +2,8 @@
 
 import { HttpError } from '../../errors.ts';
 import type { AuthSystem } from '../../auth/system.ts';
+import { runHookEvent } from '../../core/hooks.ts';
+import type { HookRegistry } from '../../core/hooks.ts';
 import { SESSION_COOKIE, clearCookie, serializeCookie, signSession } from '../../auth/session.ts';
 import type { RouteDef } from '../router.ts';
 import { json, noContent } from '../response.ts';
@@ -38,8 +40,9 @@ export function createAuthRoutes(deps: {
   secret: string;
   sessionTtlSec: number;
   basePath: string;
+  hooks?: HookRegistry;
 }): RouteDef[] {
-  const { auth, secret, sessionTtlSec, basePath } = deps;
+  const { auth, secret, sessionTtlSec, basePath, hooks } = deps;
   const cookiePath = basePath === '/' ? '/' : basePath;
 
   const login: RouteDef = {
@@ -50,10 +53,10 @@ export function createAuthRoutes(deps: {
       const identifier = requireNonEmptyString(body.identifier, 'identifier');
       const password = requireNonEmptyString(body.password, 'password');
 
-      const result = await auth.login(identifier, password, ctx.request);
-      if (result === null) {
-        throw new HttpError(401, 'UNAUTHENTICATED', 'Invalid credentials');
-      }
+      const result = await auth.login(identifier, password, {
+        caller: ctx.caller,
+        ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+      });
 
       const access = await auth.accessFor(result.role);
       const token = await signSession(
@@ -85,7 +88,18 @@ export function createAuthRoutes(deps: {
   const logout: RouteDef = {
     method: 'POST',
     segments: ['auth', 'logout'],
-    handler: (ctx) => {
+    handler: async (ctx) => {
+      await runHookEvent(
+        hooks,
+        undefined,
+        'auth.logout',
+        {
+          caller: ctx.caller,
+          ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+        },
+        {},
+        async () => {},
+      );
       const secure = ctx.url.protocol === 'https:';
       return noContent({
         'set-cookie': clearCookie(SESSION_COOKIE, cookiePath, { secure }),
@@ -121,7 +135,10 @@ export function createAuthRoutes(deps: {
       const currentPassword = requireString(body.currentPassword, 'currentPassword');
       const newPassword = requireString(body.newPassword, 'newPassword');
 
-      await auth.changePassword(ctx.caller.username, currentPassword, newPassword);
+      await auth.changePassword(ctx.caller.username, currentPassword, newPassword, {
+        caller: ctx.caller,
+        ...(ctx.request !== undefined ? { request: ctx.request } : {}),
+      });
       return noContent();
     },
   };
