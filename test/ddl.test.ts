@@ -36,6 +36,8 @@ test('SYSTEM_PREFIX and isSystemTable identify system tables', () => {
   assert.equal(isSystemTable('SQLITE_MASTER'), true);
   assert.equal(isSystemTable('Sqlite_Sequence'), true);
   assert.equal(isSystemTable('sqliteX'), false);
+  assert.equal(isSystemTable('_cf_KV'), true);
+  assert.equal(isSystemTable('_cf_custom'), true);
   assert.equal(isSystemTable('users'), false);
   assert.equal(isSystemTable('_cms'), false);
   assert.equal(isSystemTable('my_cms_users'), false);

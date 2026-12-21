@@ -181,7 +181,11 @@ function invalid(message: string): HttpError {
 export function isSystemTable(name: string): boolean {
   if (typeof name !== 'string') return false;
   const lower = name.toLowerCase();
-  return lower.startsWith(SYSTEM_PREFIX) || lower.startsWith('sqlite_');
+  return (
+    lower.startsWith(SYSTEM_PREFIX) ||
+    lower.startsWith('sqlite_') ||
+    lower.startsWith('_cf_')
+  );
 }
 
 export function validateIdent(name: string, opts?: { allowSystem?: boolean }): void {

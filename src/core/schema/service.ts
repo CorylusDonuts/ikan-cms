@@ -252,7 +252,10 @@ export function createSchemaService(deps: {
     const cached = listCache.get(LIST_ALL_KEY);
     if (cached !== undefined) return [...cached];
     const all = await sql.listTables();
-    const names = all.filter((name) => !name.toLowerCase().startsWith('sqlite_'));
+    const names = all.filter((name) => {
+      const lower = name.toLowerCase();
+      return !lower.startsWith('sqlite_') && !lower.startsWith('_cf_');
+    });
     listCache.set(LIST_ALL_KEY, names);
     return [...names];
   }

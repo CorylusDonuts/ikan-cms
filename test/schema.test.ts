@@ -1369,3 +1369,17 @@ test('dropIndex maps SQLite DROP errors to VALIDATION 400 and keeps version/inde
   const raw = await base.introspectTable('articles');
   assert.ok(raw?.indexes.some((idx) => idx.name === 'articles_title_idx'));
 });
+
+test('SchemaService hides Cloudflare internal _cf_* tables from lists and introspection', async () => {
+  const sql = makeDb();
+  await ensureSchema(sql, [
+    { name: 'posts', columns: [{ name: 'id', type: 'INTEGER', primaryKey: true }] },
+  ]);
+  await sql.exec('CREATE TABLE "_cf_KV" (key TEXT, value BLOB)');
+  const service = createSchemaService({ sql, versions: createVersionRegistry() });
+  const tables = await service.listTables();
+  assert.ok(tables.includes('posts'));
+  assert.equal(tables.some((name) => name.toLowerCase().startsWith('_cf_')), false);
+  const all = await service.listAllSchemas({ includeSystem: true });
+  assert.equal(all.some((schema) => schema.name.toLowerCase().startsWith('_cf_')), false);
+});
