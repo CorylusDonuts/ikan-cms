@@ -1,7 +1,10 @@
 import type { ErrorCode } from './errors.ts';
 import type { RowsService } from './core/rows-service.ts';
-import type { FileService } from './files/service.ts';
+import type { FilePutPreconditions, FileService } from './files/service.ts';
 import type { SchemaService } from './core/schema/service.ts';
+import type { HttpMethod } from './routing.ts';
+
+export type { HttpMethod } from './routing.ts';
 
 // Frozen public/frozen contract types for @ikan/cms. See PLAN.md §4.1.
 
@@ -412,6 +415,258 @@ export type StartupCtx = {
   ensureSchema: (specs: TableSpec[]) => Promise<void>;
 };
 
+// ---- Plugins (v2). See PLUGIN_SYSTEM.md §4.1.
+export type PermissionRequirement =
+  | { table: string; action: Action }
+  | { folder: string; action: Action };
+
+export type PermissionExpr =
+  | PermissionRequirement
+  | { anyOf: PermissionRequirement[] }
+  | { allOf: PermissionRequirement[] };
+
+export type PluginPanelMeta = {
+  /** Required if panel provided; trimmed non-empty, length <= 80 after trim */
+  label: string;
+  /** Optional; ^[A-Za-z][A-Za-z0-9-]{0,31}$; manifest uses null when absent */
+  icon?: string;
+  /** Optional finite number; default 100 */
+  order?: number;
+};
+
+export type PluginClientRef = {
+  /** AssetManifest key under assets/plugins/<id>/... */
+  entry: string;
+  /** Optional single extracted CSS AssetManifest key */
+  css?: string;
+};
+
+export type PluginRouteOptions = {
+  require?: PermissionExpr;
+};
+
+export type BoundRowsService = {
+  select(table: string, query: SelectQuery): Promise<Row[]>;
+  selectWithAggregates(
+    table: string,
+    query: SelectQuery,
+    aggregates: AggregateSpec[],
+  ): Promise<{ rows: Row[]; aggregates: Record<string, number> }>;
+  insert(table: string, values: Row): Promise<Row>;
+  update(table: string, pk: unknown, values: Row): Promise<Row | null>;
+  delete(table: string, pk: unknown): Promise<boolean>;
+};
+
+export type BoundFileService = {
+  head(key: string): Promise<BlobMeta | null>;
+  get(
+    key: string,
+    opts?: { range?: { offset: number; length: number } },
+  ): Promise<BlobObject | null>;
+  put(
+    key: string,
+    body: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array,
+    meta?: { contentType?: string; custom?: Record<string, string> },
+    preconditions?: FilePutPreconditions,
+  ): Promise<BlobMeta>;
+  delete(key: string): Promise<boolean>;
+  move(
+    from: string,
+    to: string,
+    opts?: { overwrite?: boolean },
+  ): Promise<BlobMeta>;
+  list(
+    dir: string,
+    opts?: { cursor?: string; limit?: number; includeHidden?: boolean },
+  ): Promise<{ entries: FileEntry[]; cursor: string | null }>;
+  movePrefix(
+    fromPrefix: string,
+    toPrefix: string,
+    opts?: { overwrite?: boolean; limit?: number; cursor?: string },
+  ): Promise<FileMoveBatchResult>;
+  deleteKeys(keys: string[]): Promise<FileDeleteBatchResult>;
+  deletePrefix(
+    prefix: string,
+    opts?: { limit?: number; cursor?: string },
+  ): Promise<FileDeleteBatchResult>;
+};
+
+export type BoundSchemaService = {
+  /** Requires any table permission on `name`; denies with 403 otherwise. */
+  getTable(name: string): Promise<TableSchema>;
+  /** Filtered to tables with any permission (anyTablePermission). */
+  listTables(): Promise<string[]>;
+  /** Filtered to tables with any permission (anyTablePermission). */
+  listAllSchemas(opts?: { includeSystem?: boolean }): Promise<TableSchema[]>;
+  createTable(spec: TableSpec): Promise<TableSchema>;
+  dropTable(name: string): Promise<void>;
+  addColumn(table: string, col: ColumnSpec): Promise<TableSchema>;
+  dropColumn(table: string, col: string): Promise<TableSchema>;
+  createIndex(table: string, index: IndexSpec): Promise<TableSchema>;
+  dropIndex(table: string, name: string): Promise<TableSchema>;
+};
+
+export type PluginRequestContext = {
+  request: Request;
+  url: URL;
+  /** Decoded exactly once; only this route's params. Plugin id is not included. */
+  params: Record<string, string>;
+  query: URLSearchParams;
+  /** Authenticated panel session snapshot */
+  session: SessionInfo;
+  /** Bound services; caller/request supplied automatically; RBAC/hooks still apply. */
+  rows: BoundRowsService;
+  files: BoundFileService;
+  schema: BoundSchemaService;
+  /** Dynamic permission check; throws canonical 403 HttpError on failure. */
+  require(expr: PermissionExpr): void;
+};
+
+export type PluginApiHandler = (
+  ctx: PluginRequestContext,
+) => unknown | Response | Promise<unknown | Response>;
+
+export type PluginApi = {
+  /** Register an API route relative to /plugins/<id>; allowed only during setup. */
+  route(
+    method: HttpMethod,
+    path: string,
+    handler: PluginApiHandler,
+    opts?: PluginRouteOptions,
+  ): void;
+  /** Register a hook in the plugin hook pipeline; allowed only during setup. */
+  hook(hook: Hook): void;
+};
+
+export type PluginDefinition = {
+  /** ^[a-z][a-z0-9-]{0,31}$ and unique across plugins */
+  id: string;
+  /** Panel UI metadata; requires client to be present. */
+  panel?: PluginPanelMeta;
+  /** Coarse visibility + API gate; omitted = all panel sessions. */
+  requires?: PermissionExpr;
+  /** Client asset keys; requires panel to be present. Provided from generated assets. */
+  client?: PluginClientRef;
+  /** Called exactly once synchronously during wiring creation. */
+  setup(api: PluginApi): void;
+};
+
+export type PanelPluginManifest = {
+  id: string;
+  label: string;
+  icon: string | null;
+  order: number;
+  /** Panel sub-path without base: always `/plugins/<id>` */
+  route: string;
+  /** URL pathnames already prefixed with panel base. */
+  client: { entry: string; css: string | null };
+};
+
+export type PanelRuntimeMetadata = {
+  svelte: {
+    /** Exact installed svelte package version emitted by the panel build. */
+    version: string;
+    /** Bare Svelte runtime specifier -> AssetManifest asset key. */
+    specifiers: Record<string, string>;
+  };
+};
+
+// ---- Panel client plugin protocol (v2). See PLUGIN_SYSTEM.md §7.1.
+export type Theme = 'light' | 'dark';
+
+export type PanelStore<T> = {
+  get(): T;
+  /**
+   * Subscribe to future changes only (does not invoke immediately).
+   * Returns idempotent unsubscribe. Subscriber exceptions are isolated.
+   */
+  subscribe(callback: (value: T) => void): () => void;
+};
+
+export type PanelApiOptions = {
+  query?: Record<string, string | number | boolean | undefined | null>;
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  raw?: boolean;
+};
+
+export type PanelRouteTarget = {
+  /** Full base-prefixed browser URL suitable for an anchor href. */
+  href(subPath?: string): string;
+  /** Navigate through the panel SPA router. */
+  navigate(subPath?: string, opts?: { replace?: boolean }): void;
+};
+
+export type PanelHost = {
+  session: PanelStore<SessionInfo>;
+  theme: PanelStore<Theme>;
+
+  canTable(table: string, action: Action): boolean;
+  canFolder(key: string, action: Action): boolean;
+
+  api<T = unknown>(
+    method: string,
+    path: string,
+    opts: PanelApiOptions & { raw: true },
+  ): Promise<Response>;
+  api<T = unknown>(
+    method: string,
+    path: string,
+    opts?: PanelApiOptions & { raw?: false },
+  ): Promise<T>;
+
+  pluginApi<T = unknown>(
+    method: string,
+    path: string,
+    opts: PanelApiOptions & { raw: true },
+  ): Promise<Response>;
+  pluginApi<T = unknown>(
+    method: string,
+    path: string,
+    opts?: PanelApiOptions & { raw?: false },
+  ): Promise<T>;
+
+  routes: {
+    /** Relative to /plugins/<pluginId>; default subPath "" is plugin root. */
+    plugin: PanelRouteTarget;
+    /** Relative to panel root, e.g. "/files". */
+    panel: PanelRouteTarget;
+    /** Intercept native same-origin anchor clicks. */
+    handleLinkClick(event: MouseEvent): void;
+  };
+
+  toast(message: string, kind?: 'info' | 'success' | 'error'): void;
+
+  /** Aborted when the plugin host is disposed. */
+  readonly signal: AbortSignal;
+};
+
+export type PanelRouteProps = {
+  params: Readonly<Record<string, string>>;
+  query: Readonly<Record<string, string>>;
+};
+
+export type PanelRouteView = {
+  mount(target: HTMLElement): void | Promise<void>;
+  update(props: PanelRouteProps): void;
+  unmount(): void | Promise<void>;
+};
+
+export type PanelRouteViewFactory = (
+  host: PanelHost,
+  initialProps: PanelRouteProps,
+) => PanelRouteView;
+
+export type PanelClientRoute =
+  | { path: string; view: PanelRouteViewFactory; load?: never }
+  | { path: string; load: () => Promise<PanelRouteViewFactory>; view?: never };
+
+export type PanelClientPluginDefinition = {
+  apiVersion: 1;
+  routes: PanelClientRoute[];
+};
+
 // ---- Assets / config
 export type AssetManifest = Record<string, { body: string | Uint8Array; contentType: string }>;
 
@@ -445,6 +700,7 @@ export type CmsConfig = {
   permissionsCache?: PermissionsCacheConfig;  // defaults: maxBytes=256KiB, ttlMs=60000
   hooks?: Hook[];
   assets?: AssetManifest;
+  plugins?: PluginDefinition[];
   seedAdminUser?: { username: string; password: string };
 };
 
@@ -498,4 +754,23 @@ export type Cms<E = unknown> = {
   asUser(env: E, username: string): Promise<CmsClient>;
   migrate(env: E): Promise<void>;
   ensureStarted(env: E): Promise<void>;
+};
+
+// ---- Client plugin build metadata (v2). See PLUGIN_SYSTEM.md §9.1.
+export type BuildPluginAssetsOptions = {
+  /** plugin id -> client entry source path (relative to cwd or absolute) */
+  entries: Record<string, string>;
+  /** Output generated TS module path. */
+  outFile: string;
+  /** Framework compiler plugins (e.g. @sveltejs/vite-plugin-svelte, @vitejs/plugin-react) */
+  vitePlugins?: unknown[];
+  /** Optional metadata override (defaults to panelRuntime from @ikan/cms/assets; tests). */
+  panelRuntime?: PanelRuntimeMetadata;
+  /** Optional minify; default true */
+  minify?: boolean;
+};
+
+export type BuildPluginAssetsResult = {
+  assets: AssetManifest;
+  clients: Record<string, PluginClientRef>;
 };

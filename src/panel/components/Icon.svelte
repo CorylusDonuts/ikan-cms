@@ -17,6 +17,20 @@
     folder: {
       paths: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
     },
+    plugin: {
+      paths: [
+        'M9 2v6',
+        'M15 2v6',
+        'M7 8h10a2 2 0 0 1 2 2v4a7 7 0 0 1-14 0v-4a2 2 0 0 1 2-2z',
+        'M12 22v-4',
+      ],
+    },
+    mail: {
+      paths: [
+        'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z',
+        'M22 6l-10 7L2 6',
+      ],
+    },
     file: {
       paths: [
         'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z',
@@ -251,7 +265,7 @@
     class?: string;
   } = $props();
 
-  const def = $derived(ICONS[name] ?? FALLBACK);
+  const def = $derived(Object.hasOwn(ICONS, name) ? ICONS[name]! : FALLBACK);
 </script>
 
 <svg

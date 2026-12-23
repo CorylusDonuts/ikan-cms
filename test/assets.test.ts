@@ -110,6 +110,76 @@ test('assets: immutable cache header only for assets/* with hash-like segment (>
   }
 });
 
+test('assets: long plugin/shared directory segments do not make unhashed files immutable', () => {
+  const manifest = makeManifest({
+    'assets/plugins/very-long-plugin-id-123/index.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+    'assets/plugins/very-long-plugin-id-123/style.css': {
+      body: 'a{}',
+      contentType: 'text/css',
+    },
+    'assets/plugins/very-long-plugin-id-123/deep/very-long-directory-name/app.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+    'assets/plugins/very-long-plugin-id-123/index.abcdefgh.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+    'assets/plugins/very-long-plugin-id-123/index-abcdefgh.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+    'assets/plugins/very-long-plugin-id-123/style-abcdefgh.css': {
+      body: 'a{}',
+      contentType: 'text/css',
+    },
+    'assets/shared/very-long-group-name/helper.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+    'assets/shared/very-long-group-name/helper-deadbeef.js': {
+      body: 'x',
+      contentType: 'text/javascript',
+    },
+  });
+  const handler = createAssetHandler(manifest, '/admin');
+
+  const revalidatePaths = [
+    '/assets/plugins/very-long-plugin-id-123/index.js',
+    '/assets/plugins/very-long-plugin-id-123/style.css',
+    '/assets/plugins/very-long-plugin-id-123/deep/very-long-directory-name/app.js',
+    '/assets/shared/very-long-group-name/helper.js',
+  ];
+  for (const path of revalidatePaths) {
+    const res = handler('GET', path);
+    assert.ok(res, path);
+    assert.equal(
+      res.headers.get('cache-control'),
+      'public, max-age=0, must-revalidate',
+      path,
+    );
+  }
+
+  const immutablePaths = [
+    '/assets/plugins/very-long-plugin-id-123/index.abcdefgh.js',
+    '/assets/plugins/very-long-plugin-id-123/index-abcdefgh.js',
+    '/assets/plugins/very-long-plugin-id-123/style-abcdefgh.css',
+    '/assets/shared/very-long-group-name/helper-deadbeef.js',
+  ];
+  for (const path of immutablePaths) {
+    const res = handler('GET', path);
+    assert.ok(res, path);
+    assert.equal(
+      res.headers.get('cache-control'),
+      'public, max-age=31536000, immutable',
+      path,
+    );
+  }
+});
+
 test('assets: SPA fallback only for extensionless paths (including trailing slash)', async () => {
   const handler = createAssetHandler(makeManifest(), '/admin');
 
@@ -121,6 +191,54 @@ test('assets: SPA fallback only for extensionless paths (including trailing slas
     assert.equal(res.headers.get('cache-control'), 'public, max-age=0, must-revalidate', path);
     assert.equal(await res.text(), INDEX_BODY, path);
   }
+});
+
+test('assets: dotted panel plugin deep links fall back to index.html for GET and HEAD', async () => {
+  const manifest = makeManifest({
+    'index.html': { body: TOKEN_INDEX, contentType: 'text/html; charset=utf-8' },
+  });
+  const handler = createAssetHandler(manifest, '/admin');
+  const expected = substitutedIndex('/admin');
+
+  const panelPaths = [
+    '/plugins/inbox/threads/a.b',
+    '/plugins/inbox/v1.2/users',
+    '/plugins/inbox/v1.2',
+    '/plugins/inbox/archive.tar.gz',
+  ];
+  for (const path of panelPaths) {
+    const getRes = handler('GET', path);
+    assert.ok(getRes, path);
+    assert.equal(getRes.status, 200, path);
+    assert.equal(getRes.headers.get('content-type'), 'text/html; charset=utf-8', path);
+    assert.equal(getRes.headers.get('cache-control'), 'public, max-age=0, must-revalidate', path);
+    assert.equal(await getRes.text(), expected, path);
+
+    const headRes = handler('HEAD', path);
+    assert.ok(headRes, path);
+    assert.equal(headRes.status, 200, path);
+    assert.equal(headRes.headers.get('content-type'), 'text/html; charset=utf-8', path);
+    assert.equal(headRes.body, null, path);
+  }
+
+  for (const path of [
+    '/assets/plugins/inbox/threads/missing.js',
+    '/assets/plugins/inbox/threads/a.b',
+    '/assets/plugins/inbox/v1.2/users.json',
+    '/foo/bar.png',
+    '/plugins.js',
+  ]) {
+    const res = handler('GET', path);
+    assert.ok(res, path);
+    assert.equal(res.status, 404, path);
+    assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8', path);
+    assert.equal(await res.text(), 'Not Found', path);
+  }
+
+  const head404 = handler('HEAD', '/assets/plugins/inbox/threads/missing.js');
+  assert.ok(head404);
+  assert.equal(head404.status, 404);
+  assert.equal(head404.body, null);
 });
 
 test('assets: missing asset with extension in last segment -> 404 plain text', async () => {

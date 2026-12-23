@@ -10,6 +10,7 @@ export type PanelRouteName =
   | 'rbacRoles'
   | 'rbacRole'
   | 'rbacUsers'
+  | 'plugin'
   | 'notFound';
 
 export type PanelParams = Record<string, string>;
@@ -89,6 +90,7 @@ function matchFilesRoute(rawPath: string, query: PanelQuery): PanelRoute {
  *   /rbac/roles             -> rbacRoles
  *   /rbac/roles/:name       -> rbacRole (params.name raw URL param; "~" decodes to "" public)
  *   /rbac/users             -> rbacUsers
+ *   /plugins, /plugins/:id  -> plugin (params.id decoded; params.rest raw percent-encoded)
  *   anything else           -> notFound
  *
  * Non-files routes normalize trailing slashes away. Files paths keep a trailing
@@ -122,6 +124,16 @@ export function matchPanelRoute(input: string): PanelRoute {
     segments.push(segment);
   }
 
+  if (segments[0] === 'plugins') {
+    // /plugins alone is not a plugin route.
+    if (segments.length < 2) return notFound(query);
+    const id = segments[1]!;
+    // The remainder is kept raw (percent-encoded) with segment boundaries
+    // preserved. Each segment was validated/decoded once above for safety.
+    const rest = rawSegments.length > 2 ? `/${rawSegments.slice(2).join('/')}` : '';
+    return { name: 'plugin', params: { id, rest }, query };
+  }
+
   if (segments.length === 1) {
     if (segments[0] === 'login') return { name: 'login', params: {}, query };
     if (segments[0] === 'tables') return { name: 'tables', params: {}, query };
@@ -153,8 +165,8 @@ export function matchPanelRoute(input: string): PanelRoute {
 }
 
 /** Where root ("/") should redirect once authenticated. */
-export function redirectTarget(route: PanelRoute): string | null {
-  return route.name === 'root' ? '/tables' : null;
+export function redirectTarget(route: PanelRoute, landing = '/tables'): string | null {
+  return route.name === 'root' ? landing : null;
 }
 
 /** Encode a role name for use as a route path segment ("~" represents ""). */
@@ -209,19 +221,27 @@ export function filePathFromRoute(input: PanelRoute | PanelParams | null | undef
 }
 
 /**
+ * Validate a `next` redirect target as an internal panel path, returning null
+ * when absent/invalid or when it would loop back to /login.
+ */
+export function sanitizeNextOrNull(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (value === '' || !value.startsWith('/') || value.startsWith('//')) return null;
+  if (value.includes('\\') || /[\x00-\x1f]/.test(value)) return null;
+  if (value === '/login' || value.startsWith('/login?') || value.startsWith('/login/')) {
+    return null;
+  }
+  return value;
+}
+
+/**
  * Validate a `next` redirect target as an internal panel path. Anything that
  * could leave the panel (absolute URLs, protocol-relative, backslashes, control
  * characters) or loop back to /login falls back to "/tables".
  */
 export function sanitizeNext(raw: string | null | undefined): string {
-  if (typeof raw !== 'string') return '/tables';
-  const value = raw.trim();
-  if (value === '' || !value.startsWith('/') || value.startsWith('//')) return '/tables';
-  if (value.includes('\\') || /[\x00-\x1f]/.test(value)) return '/tables';
-  if (value === '/login' || value.startsWith('/login?') || value.startsWith('/login/')) {
-    return '/tables';
-  }
-  return value;
+  return sanitizeNextOrNull(raw) ?? '/tables';
 }
 
 /** Join an internal sub-path and search into a single href ("/tables?limit=50"). */

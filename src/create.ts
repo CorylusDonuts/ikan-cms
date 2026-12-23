@@ -4,13 +4,15 @@
 import { HttpError } from './errors.ts';
 import { createAssetHandler, defaultAssets } from './http/assets.ts';
 import { matchRoute } from './http/router.ts';
-import type { RequestContext, RouteDef } from './http/router.ts';
+import type { RequestContext, RouteDef, RouteMatch } from './http/router.ts';
 import { jsonError, toErrorResponse } from './http/response.ts';
 import { createItemRoutes } from './http/routes/items.ts';
 import { createSchemaRoutes } from './http/routes/schema.ts';
 import { createTableRoutes } from './http/routes/tables.ts';
 import { createFileRoutes } from './http/routes/files.ts';
 import { createAuthRoutes } from './http/routes/auth.ts';
+import { createPluginRoutes } from './http/routes/plugins.ts';
+import { createPluginRegistry } from './plugins/registry.ts';
 import { ByteLru } from './core/cache.ts';
 import { createVersionRegistry } from './core/versions.ts';
 import type { VersionRegistry } from './core/versions.ts';
@@ -78,6 +80,12 @@ function normalizeBasePath(raw: unknown): string {
   if (typeof input !== 'string' || input.length === 0 || !input.startsWith('/')) {
     throw new Error('basePath must be a string starting with "/"');
   }
+  if (input.startsWith('//')) {
+    throw new Error('basePath must not start with "//"');
+  }
+  if (/[\s\\?#\u0000-\u001F\u007F-\u009F]/.test(input)) {
+    throw new Error('basePath contains unsafe characters');
+  }
   if (input === '/') return '/';
   const stripped = input.replace(/\/+$/, '');
   return stripped === '' ? '/' : stripped;
@@ -116,6 +124,11 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
   const sql = config.sql;
   const blob = config.blob;
 
+  const registry = createPluginRegistry(config.plugins, {
+    assets: config.assets,
+    basePath: config.basePath,
+  });
+
   const versions = createVersionRegistry();
   const cache = buildCache(config);
 
@@ -124,9 +137,10 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
   }
   let services: HookServices | undefined;
   const systemHooks = createSystemHooks({ sql, adminRole: config.adminRole });
+  const userHooks = [...(config.hooks ?? []), ...registry.hooks()];
   const hookRegistry = createHookRegistry({
     system: systemHooks,
-    user: config.hooks ?? [],
+    user: userHooks,
     getServices: () => services!,
   });
 
@@ -172,6 +186,7 @@ function buildWiring(rawConfig: CmsConfig): Wiring {
       basePath: config.basePath,
       hooks: hookRegistry,
     }),
+    ...createPluginRoutes(registry, { rows, files, schema }),
   ];
 
   return { config, versions, schema, rows, files, auth, hooks: hookRegistry, startup, assets, routes };
@@ -492,7 +507,9 @@ export function createCms<E = unknown>(
             hooks: w.hooks,
             secret: w.config.secret,
           }));
-        const match = matchRoute(w.routes, req.method, apiSub);
+        const match: RouteMatch = apiSub.startsWith('/')
+          ? { kind: 'no_match' }
+          : matchRoute(w.routes, req.method, apiSub);
         if (match.kind === 'no_match') {
           return bodylessError(jsonError(404, 'NOT_FOUND', 'not found'));
         }

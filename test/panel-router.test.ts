@@ -11,6 +11,7 @@ import {
   parseQuery,
   redirectTarget,
   sanitizeNext,
+  sanitizeNextOrNull,
 } from '../src/panel/lib/router.ts';
 import {
   apiUrl,
@@ -190,6 +191,83 @@ test('router: unknown paths, bad encodings, and dotted segments -> notFound', ()
   }
 });
 
+test('router: plugin routes decode id once and preserve raw rest', () => {
+  assert.deepEqual(matchPanelRoute('/plugins/inbox'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/threads'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/threads' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/threads/'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/threads' },
+    query: {},
+  });
+  // Rest stays raw percent-encoded with segment boundaries preserved.
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/a%2Fb'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/a%2Fb' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/a%2Fb/c%25d'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/a%2Fb/c%25d' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/a%20b'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/a%20b' },
+    query: {},
+  });
+  // Id is decoded exactly once.
+  assert.deepEqual(matchPanelRoute('/plugins/in%62ox/x'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/x' },
+    query: {},
+  });
+  assert.deepEqual(matchPanelRoute('/plugins/a%20b'), {
+    name: 'plugin',
+    params: { id: 'a b', rest: '' },
+    query: {},
+  });
+  // Query uses existing parseQuery semantics (first value wins).
+  assert.deepEqual(matchPanelRoute('/plugins/inbox/threads/42?tab=1&tab=2&q=a%20b'), {
+    name: 'plugin',
+    params: { id: 'inbox', rest: '/threads/42' },
+    query: { tab: '1', q: 'a b' },
+  });
+  assert.equal(matchPanelRoute('/plugins').name, 'notFound');
+  assert.equal(matchPanelRoute('/plugins/').name, 'notFound');
+});
+
+test('router: plugin route validation rejects bad encoding, dots, and empty segments', () => {
+  for (const bad of [
+    '/plugins/inbox/%ZZ',
+    '/plugins/inbox/a/%ZZ',
+    '/plugins/inbox/%2E%2E',
+    '/plugins/inbox/%2e%2e/x',
+    '/plugins/inbox/%2E',
+    '/plugins/inbox/../x',
+    '/plugins/inbox/./x',
+    '/plugins/inbox/a//b',
+    '/plugins/inbox//x',
+    '/plugins/%2E%2E',
+    '/plugins/%2E',
+    '/plugins//x',
+  ]) {
+    assert.equal(matchPanelRoute(bad).name, 'notFound', bad);
+  }
+});
+
 test('router: query parsing and first-value-wins duplicates', () => {
   assert.deepEqual(parseQuery('?sort=-id&limit=50'), { sort: '-id', limit: '50' });
   assert.deepEqual(parseQuery('a=1&a=2&b=hello+world'), { a: '1', b: 'hello world' });
@@ -207,6 +285,7 @@ test('router: query parsing and first-value-wins duplicates', () => {
 
 test('router: redirectTarget and role encode/decode helpers', () => {
   assert.equal(redirectTarget(matchPanelRoute('/')), '/tables');
+  assert.equal(redirectTarget(matchPanelRoute('/'), '/plugins/inbox'), '/plugins/inbox');
   assert.equal(redirectTarget(matchPanelRoute('/tables')), null);
   assert.equal(encodeRoleName(''), '~');
   assert.equal(encodeRoleName('editor'), 'editor');
@@ -277,6 +356,18 @@ test('router: sanitizeNext only accepts internal panel paths', () => {
   assert.equal(sanitizeNext('/tables\u0000'), '/tables');
   assert.equal(sanitizeNext('/login'), '/tables');
   assert.equal(sanitizeNext('/login?next=/tables'), '/tables');
+});
+
+test('router: sanitizeNextOrNull preserves valid plugin deep links and reports invalid as null', () => {
+  assert.equal(sanitizeNextOrNull('/plugins/inbox/threads/1?tab=open'), '/plugins/inbox/threads/1?tab=open');
+  assert.equal(sanitizeNextOrNull(' /files/docs/ '), '/files/docs/');
+  assert.equal(sanitizeNextOrNull(undefined), null);
+  assert.equal(sanitizeNextOrNull(null), null);
+  assert.equal(sanitizeNextOrNull(''), null);
+  assert.equal(sanitizeNextOrNull('https://evil.example/plugins/x'), null);
+  assert.equal(sanitizeNextOrNull('//evil.example/plugins/x'), null);
+  assert.equal(sanitizeNextOrNull('/login'), null);
+  assert.equal(sanitizeNextOrNull('/login?next=/tables'), null);
 });
 
 test('router: joinSubPath', () => {

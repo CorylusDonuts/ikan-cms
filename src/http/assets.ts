@@ -29,9 +29,14 @@ function substituteIndexBody(
 
 function isHashLikeKey(key: string): boolean {
   if (!key.startsWith('assets/')) return false;
-  // Split on path separators and dot delimiters so hashes like
-  // "app.abc12345.js" or "index-abc12345.js" are detected.
-  const tokens = key.split(/[/.]/);
+  // Only the filename/base segment can carry a content hash. Directory
+  // segments (e.g. a long plugin id under assets/plugins/<id>/) must not make
+  // unhashed files immutable.
+  const lastSlash = key.lastIndexOf('/');
+  const filename = lastSlash === -1 ? key : key.slice(lastSlash + 1);
+  // Split on dot delimiters so hashes like "app.abc12345.js" are detected;
+  // hyphenated names like "app-ABCDEFGH.js" stay a single token.
+  const tokens = filename.split('.');
   return tokens.some((token) => /^[A-Za-z0-9_-]{8,}$/.test(token));
 }
 
@@ -83,7 +88,8 @@ export function createAssetHandler(
     }
 
     const lastSegment = key.slice(key.lastIndexOf('/') + 1);
-    if (lastSegment.includes('.')) {
+    const isPanelPluginPath = key === 'plugins' || key.startsWith('plugins/');
+    if (lastSegment.includes('.') && !isPanelPluginPath) {
       const headers = new Headers();
       headers.set('content-type', 'text/plain; charset=utf-8');
       const body = method === 'HEAD' ? null : 'Not Found';

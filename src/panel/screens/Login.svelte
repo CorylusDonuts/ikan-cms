@@ -5,7 +5,7 @@
   import ThemeToggle from '../components/ThemeToggle.svelte';
   import { ApiError } from '../lib/api.ts';
   import { errorMessage } from '../lib/format.ts';
-  import { sanitizeNext } from '../lib/router.ts';
+  import { sanitizeNextOrNull } from '../lib/router.ts';
   import { navigate, router } from '../lib/router.svelte.ts';
   import { login } from '../lib/session.svelte.ts';
 
@@ -26,8 +26,10 @@
     try {
       const info = await login(identifier.trim(), password);
       if (info.panel === true) {
-        const next = sanitizeNext(router.route.query.next);
-        navigate(next, { replace: true });
+        // Explicit valid `next` (including plugin deep links) takes precedence;
+        // otherwise land on the session-aware landing path via App root handling.
+        const next = sanitizeNextOrNull(router.route.query.next);
+        navigate(next ?? '/', { replace: true });
       }
       // If panel access is false, App renders the NoAccess screen for the new session.
     } catch (err) {

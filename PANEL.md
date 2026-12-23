@@ -360,7 +360,9 @@ No runtime deps beyond Svelte. No router/grid/UI library, icons inline SVG, fetc
 - Routes (relative to base): `/login`, `/tables` (create table via `/tables?new=1`, so a table
   named `new` can still be opened at `/tables/new`), `/tables/:table`,
   `/tables/:table/edit`, `/files`, `/files/*path`, `/rbac/roles`, `/rbac/roles/:name`, `/rbac/users`,
-  and redirect `/` → `/tables` (or `/login` if unauthenticated). Unknown → NotFound screen.
+  `/plugins/:id` and `/plugins/:id/*rest`, and redirect `/` → the session landing route
+  (`/tables`, `/files`, RBAC, or the first accessible plugin manifest; §8 below), or `/login`
+  if unauthenticated. Unknown → NotFound screen.
 - History API pushState, popstate handled, anchor clicks intercepted for internal routes, modifier
   clicks open normally. SPA fallback already served by asset handler for extensionless paths.
 - URL query state for row browser (`sort`, `filter`, `q`, `limit`, `offset`), file path in pathname.
@@ -826,3 +828,258 @@ instead of client-side recursive listing/per-file loops:
 - Server-side gating of panel bundle (login must load publicly, and data is RBAC-gated server-side).
 - Platform limits (D1 queries/invocation incl. aggregate count cost, R2 stream/limits, Workers
   bundle size/memory, PBKDF2 CPU) are notes, not bugs.
+
+---
+
+## 8. Plugin system (v2)
+
+The v2 plugin architecture extends this panel without changing the single-SPA
+shell model. The frozen contract is [`PLUGIN_SYSTEM.md`](./PLUGIN_SYSTEM.md)
+(§7 client protocol, §8 panel shell integration, §9 build helper, §10 trust);
+this section summarizes the panel-side pieces. The runnable example is
+[`examples/plugins/inbox`](./examples/plugins/inbox) and README §15 documents
+the end-to-end workflow.
+
+### 8.1 Routing and manifest
+
+- **Router**: adds `PanelRouteName` `'plugin'` with route shape
+  `{ name: 'plugin', params: { id, rest }, query }`. `/plugins` alone →
+  not found. `/plugins/<id>` → `id` decoded once (invalid percent / `.`/`..` /
+  empty → not found), `rest: ''`. `/plugins/<id>/<seg...>` stores `rest` as the
+  **raw percent-encoded** remainder starting with `/` (never decoded/re-split,
+  so `/plugins/inbox/a%2Fb` keeps `rest: '/a%2Fb'`); every raw remainder segment
+  is decoded once only to reject invalid encodings, empty segments, and
+  `.`/`..` segments. Trailing slashes are stripped by normal route
+  normalization (`/plugins/inbox/x/` → rest `'/x'`); query parsing is the
+  existing first-value-wins `parseQuery`. Core routes/pages keep existing
+  matching and redirects.
+- **Manifest store** (`src/panel/lib/plugins.svelte.ts`): `status:
+  'loading' | 'ready' | 'error'`, `plugins: PanelPluginManifest[]`,
+  `error: string | null`. Loads `GET ${apiBase}/plugins` only for a ready panel
+  session, with a generation token and abort controller; stale completions are
+  ignored, errors surface a retryable shell error (401 follows the normal
+  unauthorized/session-clear path), and `resetPlugins()` synchronously clears
+  state on logout / session identity or panel-flag change. The store never
+  loops on error; retry is explicit.
+- **Manifest shape**: `{ id, label, icon, order, route: '/plugins/<id>',
+  client: { entry, css } }` with URLs already base-prefixed by the server;
+  entries are sorted/filtered server-side by `requires` and never include hooks,
+  routes, permission expressions, or raw asset keys. Labels/icons are escaped
+  display text in Svelte.
+
+### 8.2 Nav, landing, and screen gating
+
+- **Nav**: existing core nav groups remain capability-gated. When manifests
+  are non-empty, a `Plugins` group renders after core groups: each link uses
+  `panelUrl(base, manifest.route)`, intercepted native click
+  (`handleLinkClick`), active state when the current route is `plugin` with
+  matching `id`, `<Icon name={manifest.icon ?? 'plugin'} />` (Icon includes
+  `plugin` fallback and `mail`), and escaped label text. `panel.order` affects
+  only manifest/nav ordering, never hook order.
+- **Landing resolver** (`src/panel/lib/landing.ts`): for panel sessions,
+  priority is `/tables` (if visible) → `/files` → RBAC roles/users (visible
+  capability) → first manifest `route` (if plugins exist) → `/tables`
+  fallback. `/` and login without a valid `next` use this resolver; if landing
+  depends on manifests not yet loaded, the shell shows the boot/loading state
+  instead of prematurely redirecting, then redirects when the store settles.
+  Explicit `next` after login (validated by existing `sanitizeNext`) still wins
+  so deep links to `/plugins/...` survive login.
+- **Gating/empty states**: core screens require their existing capabilities
+  (tables/files/RBAC) and otherwise render `Page not found` without fetching
+  their data. A plugin route always renders `PluginScreen` (its own
+  loading/not-found/error states). The "Nothing here yet" empty state appears
+  only when the session is panel-ready, `visibleNav` is empty, manifests are
+  `ready` with zero accessible plugins, and the route is not a plugin route;
+  while manifests are loading with no core nav destination, show a spinner.
+
+### 8.3 PluginScreen lifecycle
+
+`src/panel/lib/plugin-runtime.ts` contains pure/injectable helpers (path
+validation, module validation, shared-route matching, route props/equality,
+module cache, CSS link manager, plugin controller); `plugin-host.ts` builds the
+`PanelHost`; `PluginScreen.svelte` orchestrates the active plugin route.
+
+1. If the manifest store is loading → spinner; error → shell error with Retry
+   (`loadPlugins()`); ready without a manifest for `params.id` → `Page not
+   found` (no module import). Never import a plugin that is not in the manifest.
+2. On manifest/plugin/route change: cancel the previous activation token,
+   unmount the prior view (await/catch), release its CSS ref, dispose its host,
+   then start the new one.
+3. **CSS**: if `manifest.client.css` is non-null, acquire it through the
+   deduplicated ref-counted `<link rel="stylesheet" data-plugin-css="<id>">`
+   manager. Load/error settles the acquire; errors log a warning, remove/mark
+   the failed link, and do not block mounting. Release on unmount/leave/plugin
+   change/logout; removing the last reference removes the link.
+4. **Module import**: dynamic `import(entryUrl)` through a cache keyed by URL;
+   failure evicts the cache entry. Retry re-imports with a cache-busting
+   `?cms_plugin_retry=<n>` query (the asset handler ignores query strings) and
+   re-validates with `validatePluginModule` (default export, `apiVersion === 1`,
+   non-empty routes, valid strict paths, exactly one of `view`/`load`,
+   duplicate-shape rejection).
+5. **Route match**: match `route.params.rest` (raw) with the shared
+   `matchCompiledRoutes` using static-first precedence and dot-segment
+   rejection. No match → unmount/dispose/release and render the plugin
+   not-found state.
+6. **Host + view**: create a fresh `PanelHost` per active view; resolve the
+   view factory (`load()` first when lazy), append a
+   `div.plugin-root[data-plugin-id]` target inside the plugin content area,
+   and `await view.mount(target)`. Show loading while mount is pending; if
+   cancelled before mount resolves, immediately call `unmount()` in
+   try/catch and discard so stale UI is never attached.
+7. **Updates**: for subsequent query/param changes that still match the same
+   route definition, build fresh props; if changed and mounted, call
+   `view.update(nextProps)` synchronously (errors caught); if mount is still
+   pending, queue the latest props and apply after mount resolves if still
+   active; if props are equal, do nothing. Never remount for query/param
+   changes. Switching to a different route definition within the same plugin
+   tears down the old view/host (CSS refs are reused by href) and mounts the
+   new view.
+8. **Cleanup/teardown**: leaving the plugin route, logout, or plugin change
+   cancels tokens, awaits/catches `unmount`, removes the target, disposes the
+   host (aborting `host.signal`, in-flight host API calls, and host store
+   subscriptions), and releases CSS refs. Unmount errors are logged and never
+   block navigation. Route-view errors (factory/load/mount/update) clear the
+   target, best-effort `unmount`, dispose the host, and show the shell error
+   state with Retry (retrying entry load uses cache-busting; view errors create
+   a fresh view/host/target).
+9. **Wrapper/layout**: plugin root nodes carry `.plugin-root` and
+   `data-plugin-id`; minimal wrapper styles (`min-width: 0`, inherited text
+   color, loading/error states) use panel tokens in `src/panel/app.css`. The
+   plugin owns its inner layout. Plugin content renders inside the existing
+   `.app-main` outlet; the single header/sidebar/router/theme/toast shell
+   remains panel-owned.
+
+### 8.4 Client protocol and `PanelHost`
+
+Framework-agnostic client entries are built as browser ESM bundles and
+default-export `definePanelPlugin({ apiVersion: 1, routes })` from
+`@ikan/cms/panel-client`. A route has a strict relative `path` (relative to
+`/plugins/<id>`) and either `view` or `load`; views implement
+`mount(target)`, `update(nextProps)`, `unmount()`. Props are fresh
+`{ params, query }` records. No framework, Svelte, or panel-internal imports
+are required.
+
+`PanelHost` exposes no `pluginId`/`basePath`:
+
+- `session` / `theme`: `PanelStore` snapshots (`get()`, future-only
+  `subscribe()` returning idempotent unsubscribe). The host subscribes to
+  panel session/theme stores, isolates subscriber exceptions, removes all
+  subscriptions on disposal, and suppress unchanged values.
+- `canTable(table, action)` / `canFolder(key, action)`: evaluators over the
+  current session snapshot using core permission semantics (UX only; server
+  RBAC remains authoritative).
+- `api(method, path, opts?)` / `pluginApi(method, path, opts?)`: fetch wrappers
+  relative to the panel API base and `/plugins/<id>` (`pluginApi` path `/` maps
+  to the plugin API root). Both validate paths (leading slash normalization;
+  reject `?`, `#`, `\`, control chars, empty/trailing segments, dot segments;
+  invalid path rejects with `ApiError(400, 'VALIDATION', ...)` without a
+  network call), support `query`, `body`, `headers`, `signal`, and
+  `raw: true`; non-raw unwraps `{ data }`; errors throw canonical `ApiError`
+  and preserve existing 401 handling. Host disposal aborts `host.signal` and
+  in-flight host calls without triggering logout/ApiError conversion.
+- `routes.plugin` / `routes.panel`: `href(subPath?)` (base-prefixed URL) and
+  `navigate(subPath?, { replace? })` (SPA navigation) with validated subpaths;
+  `routes.handleLinkClick(event)` delegates to the panel router's anchor
+  interceptor.
+- `toast(message, kind?)` calls the panel toast host; `signal` is aborted on
+  host disposal. Plugin views must stop/ignore async writes after unmount.
+
+### 8.5 Theme, CSS, and tokens
+
+- The panel owns `document.documentElement.dataset.theme` (`light|dark`) and
+  `localStorage['cms-theme']`, plus `color-scheme`. `theme.svelte.ts` adds a
+  host subscription (`subscribeTheme`) on actual theme changes; `host.theme`
+  wraps it as `PanelStore<'light' | 'dark'>`. Plugin JS reads `host.theme`; CSS
+  custom properties update automatically.
+- `src/panel/app.css` defines the stable tokens plugin CSS should use:
+  foundation (`--radius`, `--radius-sm`, `--font-sans`, `--font-mono`,
+  `--sidebar-w`, `--header-h`), surfaces/text (`--bg`, `--surface`,
+  `--surface-2`, `--text`, `--muted`, `--border`, `--border-strong`), primary
+  (`--primary`, `--primary-hover`, `--primary-soft`, `--primary-text`,
+  `--on-primary`, `--primary-tint`, `--focus-ring`), danger/success
+  (`--danger*`, `--success*`, `--on-danger`, `--on-success`), info/warning
+  (`--info-soft`, `--info-border`, `--info-text`, `--warning`), and effects
+  (`--overlay`, `--shadow-sm`, `--shadow-md`, `--shadow-lg`). Define namespaced
+  custom properties for plugin-specific colors.
+- Plugin CSS must scope selectors under plugin classes or `[data-plugin-id]`,
+  use tokens, avoid overrides of `body`/`*`/`:root`/`html` and panel internal
+  classes, avoid setting `data-theme`/theme toggles, and not mutate the
+  panel's theme attributes/localStorage. Dark overrides use tokens or
+  `html[data-theme='dark']` scoping. At most one extracted CSS asset per
+  plugin entry (`client.css`), loaded/cleaned by the shell as in §8.3.
+
+### 8.6 Build integration, trust, and limits
+
+- Host build scripts use `buildPluginAssets` from `@ikan/cms/build` (Vite is a
+  host dev dependency; no core runtime dependencies) to emit hashed plugin
+  JS/CSS/assets under `assets/plugins/<id>/` plus a generated module exporting
+  `pluginAssets` and `pluginClients` (README §15.4, examples/plugins/README).
+  The host merges `{ ...panelAssets, ...pluginAssets }` into `CmsConfig.assets`
+  and passes `pluginClients[id]` to its server plugin definition.
+- **Automatic shared chunks**: no shared-package option is needed.
+  `buildPluginAssets` records transitive bare package imports (including bare
+  imports inside package modules and static CJS `require`) while ignoring
+  virtual/internal ids, relative/absolute paths, host-project alias targets
+  (including aliases matching the host package name), node builtins, and
+  unresolved/non-package ids. Package identity is `(name, resolved version,
+  canonical real package directory)`; when an identity is used by at least two
+  entries, all used subpath facades of that identity are promoted so subpath
+  imports share internal modules/state via common chunks. Single-entry
+  identities, different versions, and same name/version from different
+  directories stay private. One multi-entry Vite/Rolldown shared build emits
+  facades + common chunks under `assets/shared/auto/` (cycles are supported via
+  common chunks; unreferenced shared assets are pruned). Facades are narrowed
+  to union-needed named/default/re-export/side-effect bindings across all using
+  modules (wildcard fallback for namespace, `export *`, dynamic `import()`, or
+  ambiguous/CommonJS forms), keeping unused exports tree-shaken.
+- **Shared CSS and CJS fallback**: all shared CSS reachable from each facade
+  (including CSS on common/lazy chunks) is loaded through each using plugin's
+  `client.css` wrapper as relative `@import` rules followed by the plugin's own
+  CSS; one CSS asset per plugin remains and orphan shared CSS is not emitted.
+  The shared build includes host `vitePlugins` for custom package transforms;
+  failed builds or missing/unrepresentable required CJS exports (e.g.
+  dynamic getters) fall back to private per-entry bundling with a warning. A CJS
+  `require()` of a specifier outside shared facades conservatively excludes
+  that specifier from auto-sharing and panel Svelte externalization with a
+  warning (no runtime `require` shim; warnings only when sharing is considered).
+- **Automatic panel Svelte runtime reuse**: the panel build emits shared Svelte
+  runtime facade chunks + `panelRuntime` metadata (`src/assets.ts`) and an
+  import map in `index.html` with relative chunk URLs. For an entry graph that
+  imports Svelte runtime specifiers, every reachable Svelte package
+  identity/version (including nested `node_modules`) must resolve to package
+  `svelte` at exactly `panelRuntime.svelte.version`, all used specifiers must
+  be mapped, and no module may CJS-`require` a Svelte runtime specifier. When
+  satisfied, `buildPluginAssets` automatically leaves those specifiers external
+  in plugin JS and eligible shared chunks for the panel import map, excludes
+  them from auto-sharing, and does not copy them into `pluginAssets`. Otherwise
+  it warns and falls back to private or auto-shared Svelte bundling; a shared
+  package whose using entries disagree on panel-share eligibility is kept
+  private with a warning, and Svelte transitive dependencies are not
+  auto-shared/pruned as orphans when Svelte itself is panel-externalized.
+  Non-Svelte packages still auto-share; the protocol is unchanged and panel
+  components/stores are never exported.
+- Passing `shared` or `sharePanelSvelte` to `buildPluginAssets` (even as an
+  own property with value `undefined`) is rejected with a clear error; both
+  behaviors are always auto-detected.
+- **Trust model**: plugins are trusted first-party code. Server plugin code is
+  bundled into the host Worker at deploy time (no runtime install/server code
+  loading); client entries are public same-origin assets dynamically imported
+  by the shell (no iframe sandbox, CSS isolation guarantee, or third-party
+  isolation). The server is the security boundary; client gating is UX only.
+  There is no panel component/state export and no plugin-specific permission
+  schema.
+- **Non-goals**: runtime plugin install/enable UI, untrusted third-party
+  sandboxing, cross-framework panel component/state sharing, plugin i18n/nav
+  badges/settings/hot reload/server dependency ordering, enforced CSS/table
+  namespace isolation, and unauthenticated plugin HTTP endpoints.
+
+### 8.7 Verification
+
+- Node tests cover pure panel plugin logic without runes/DOM:
+  `test/panel-router.test.ts`, `test/panel-api.test.ts`,
+  `test/panel-plugins.test.ts`, `test/panel-client-protocol.test.ts`,
+  `test/plugin-build.test.ts`, `test/plugin-example.test.ts`, plus server
+  registry/route/integration suites.
+- `npm run panel:check` (svelte-check), `npm run panel:build` (panel assets +
+  import map/runtime metadata), `npm run typecheck`, and `npm test` are the
+  recurring gates.

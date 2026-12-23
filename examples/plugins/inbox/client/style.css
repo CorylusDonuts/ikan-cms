@@ -1,0 +1,149 @@
+/* Example plugin CSS: scoped under .inbox-root and built from panel tokens. */
+.inbox-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  color: var(--text);
+}
+
+.inbox-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.inbox-title {
+  margin: 0;
+  font-size: 1.25rem;
+  color: var(--text);
+}
+
+.inbox-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.inbox-search,
+.inbox-composer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.inbox-input,
+.inbox-textarea {
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.inbox-textarea {
+  min-height: 72px;
+  flex: 1 1 240px;
+}
+
+.inbox-button,
+.inbox-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--primary-text);
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.inbox-button:focus-visible,
+.inbox-link:focus-visible,
+.inbox-input:focus-visible,
+.inbox-textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.inbox-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.inbox-button--primary {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+}
+
+.inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inbox-item {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.inbox-item--unread {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.inbox-item-link {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.inbox-item-subject {
+  font-weight: 600;
+}
+
+.inbox-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--primary-tint);
+  color: var(--primary-text);
+  font-size: 0.75rem;
+}
+
+.inbox-status {
+  margin: 0;
+  color: var(--muted);
+}
+
+.inbox-message-body,
+.inbox-attachment {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.inbox-error {
+  color: var(--danger-text);
+}

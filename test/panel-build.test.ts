@@ -1,12 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { panelAssets } from '../src/panel/assets.generated.ts';
-import { panelAssets as reexportedPanelAssets } from '../src/assets.ts';
-import type { AssetManifest } from '../src/types.ts';
+import { panelAssets, panelRuntime } from '../src/panel/assets.generated.ts';
+import {
+  panelAssets as reexportedPanelAssets,
+  panelRuntime as reexportedPanelRuntime,
+} from '../src/assets.ts';
+import type { AssetManifest, PanelRuntimeMetadata } from '../src/types.ts';
 
-test('panel build: assets.generated exports a valid AssetManifest', () => {
+test('panel build: assets.generated exports a valid AssetManifest and runtime metadata', () => {
   assert.equal(reexportedPanelAssets, panelAssets);
+  assert.equal(reexportedPanelRuntime, panelRuntime);
   const manifest: AssetManifest = panelAssets;
+  const runtime: PanelRuntimeMetadata = panelRuntime;
+  assert.equal(typeof runtime.svelte.version, 'string');
+  assert.ok(runtime.svelte.version.length > 0);
+  assert.ok(Object.keys(runtime.svelte.specifiers).length > 0);
+
   const keys = Object.keys(manifest);
   assert.ok(keys.length >= 3, 'expected index.html + js + css');
 
@@ -29,7 +38,7 @@ test('panel build: assets.generated exports a valid AssetManifest', () => {
   }
 });
 
-test('panel build: index.html keeps the base-path sentinel and bootstrap before module script', () => {
+test('panel build: index.html keeps the base-path sentinel and bootstrap before import map/module script', () => {
   const index = panelAssets['index.html'];
   assert.ok(index, 'index.html exists');
   assert.equal(index.contentType, 'text/html; charset=utf-8');
@@ -51,28 +60,48 @@ test('panel build: index.html keeps the base-path sentinel and bootstrap before 
   assert.equal(/["'(]\/assets\//.test(html), false, 'no root-absolute /assets/ references');
 
   const bootstrapIndex = html.indexOf('window.__CMS_BASE__ = __CMS_BASE_PATH_JSON__');
+  const importMapMatch = /<script\b[^>]*type\s*=\s*["']importmap["'][^>]*>/i.exec(html);
   const scriptModuleIndex = html.search(/<script[^>]*type="module"/);
   assert.ok(bootstrapIndex !== -1, 'bootstrap present');
+  assert.ok(importMapMatch, 'import map present');
   assert.ok(scriptModuleIndex !== -1, 'module script present');
-  assert.ok(bootstrapIndex < scriptModuleIndex, 'bootstrap runs before the module script');
+  assert.ok(bootstrapIndex < importMapMatch.index, 'bootstrap runs before the import map');
+  assert.ok(importMapMatch.index < scriptModuleIndex, 'import map precedes the module script');
   assert.ok(
     html.indexOf('<base') === -1,
     'static <base> tag is injected at runtime, not baked in',
   );
 });
 
-test('panel build: hashed JS and CSS assets with expected content types', () => {
+test('panel build: hashed JS, shared runtime chunks, and CSS assets with expected content types', () => {
   const keys = Object.keys(panelAssets);
   const jsKeys = keys.filter((key) => /^assets\/.*\.js$/.test(key));
   const cssKeys = keys.filter((key) => /^assets\/.*\.css$/.test(key));
   assert.ok(jsKeys.length >= 1, 'hashed JS bundle emitted');
   assert.ok(cssKeys.length >= 1, 'hashed CSS bundle emitted');
-  for (const key of jsKeys) {
-    assert.match(key, /^assets\/index-[A-Za-z0-9_-]+\.js$/);
+
+  const panelJsKeys = jsKeys.filter((key) => /^assets\/index-[A-Za-z0-9_-]+\.js$/.test(key));
+  const runtimeJsKeys = jsKeys.filter((key) => key.startsWith('assets/shared/svelte/'));
+  assert.ok(panelJsKeys.length >= 1, 'hashed panel JS bundle emitted');
+  assert.ok(runtimeJsKeys.length >= 1, 'shared Svelte runtime chunks emitted');
+  assert.equal(
+    panelJsKeys.length + runtimeJsKeys.length,
+    jsKeys.length,
+    'all JS assets are either panel bundles or shared Svelte runtime chunks',
+  );
+
+  for (const key of panelJsKeys) {
     const entry = panelAssets[key]!;
     assert.equal(entry.contentType, 'text/javascript; charset=utf-8');
     assert.equal(typeof entry.body, 'string');
     assert.ok((entry.body as string).length > 1000);
+  }
+  for (const key of runtimeJsKeys) {
+    assert.match(key, /^assets\/shared\/svelte\/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.js$/);
+    const entry = panelAssets[key]!;
+    assert.equal(entry.contentType, 'text/javascript; charset=utf-8');
+    assert.equal(typeof entry.body, 'string');
+    assert.ok((entry.body as string).length > 0);
   }
   for (const key of cssKeys) {
     assert.match(key, /^assets\/index-[A-Za-z0-9_-]+\.css$/);
@@ -83,8 +112,11 @@ test('panel build: hashed JS and CSS assets with expected content types', () => 
   }
 
   const html = panelAssets['index.html']!.body as string;
-  for (const key of [...jsKeys, ...cssKeys]) {
+  for (const key of [...panelJsKeys, ...cssKeys]) {
     assert.ok(html.includes(`./${key}`), `index.html references ./${key}`);
+  }
+  for (const key of Object.values(panelRuntime.svelte.specifiers)) {
+    assert.ok(html.includes(`./${key}`), `import map references ./${key}`);
   }
 });
 

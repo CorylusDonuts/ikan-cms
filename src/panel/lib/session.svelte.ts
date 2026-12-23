@@ -10,6 +10,36 @@ let session = $state<SessionInfo | null>(null);
 let status = $state<SessionStatus>('loading');
 let error = $state<string | null>(null);
 
+const sessionListeners = new Set<(session: SessionInfo | null) => void>();
+
+function assignSession(next: SessionInfo | null): void {
+  if (Object.is(session, next)) return;
+  session = next;
+  for (const listener of [...sessionListeners]) {
+    try {
+      listener(next);
+    } catch (err) {
+      console.error('[panel session] subscriber failed', err);
+    }
+  }
+}
+
+/**
+ * Subscribe to future session changes (refresh/login/logout/401). Does not call
+ * immediately; returns an idempotent unsubscribe. Subscriber errors are isolated.
+ */
+export function subscribeSession(
+  callback: (session: SessionInfo | null) => void,
+): () => void {
+  sessionListeners.add(callback);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    sessionListeners.delete(callback);
+  };
+}
+
 export const sessionStore = {
   get session(): SessionInfo | null {
     return session;
@@ -32,7 +62,7 @@ function intendedPathForLogin(): string | null {
 }
 
 export function onUnauthorized(_error: ApiError): void {
-  session = null;
+  assignSession(null);
   status = 'ready';
   error = null;
   const next = intendedPathForLogin();
@@ -48,13 +78,13 @@ setUnauthorizedHandler(onUnauthorized);
 export async function refreshSession(): Promise<SessionInfo | null> {
   try {
     const info = await api.me();
-    session = info;
+    assignSession(info);
     status = 'ready';
     error = null;
     return info;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      session = null;
+      assignSession(null);
       status = 'ready';
       error = null;
       return null;
@@ -70,7 +100,7 @@ export async function boot(): Promise<void> {
   try {
     await refreshSession();
   } catch (err) {
-    session = null;
+    assignSession(null);
     status = 'error';
     error = errorMessage(err);
   }
@@ -79,7 +109,7 @@ export async function boot(): Promise<void> {
 /** Log in with username-or-email + password; throws ApiError on failure. */
 export async function login(identifier: string, password: string): Promise<SessionInfo> {
   const info = await api.login(identifier, password);
-  session = info;
+  assignSession(info);
   status = 'ready';
   error = null;
   return info;
@@ -92,7 +122,7 @@ export async function logout(): Promise<void> {
   } catch {
     // Local session still cleared; the server cookie will expire eventually.
   }
-  session = null;
+  assignSession(null);
   status = 'ready';
   error = null;
   navigate('/login', { replace: true });

@@ -10,6 +10,7 @@ import type {
   FileEntry,
   FileMoveBatchResult,
   IndexSpec,
+  PanelPluginManifest,
   RoleRow,
   Row,
   SessionInfo,
@@ -45,6 +46,7 @@ export type RequestOptions = {
   raw?: boolean;
   base?: string;
   skipUnauthorized?: boolean;
+  signal?: AbortSignal;
 };
 
 const STATUS_CODES: Record<number, string> = {
@@ -75,6 +77,35 @@ function notifyUnauthorized(error: ApiError): void {
   }
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    err !== null &&
+    typeof err === 'object' &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+/** Resolve the abort reason for a signal (DOMException AbortError by default). */
+export function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  try {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  } catch {
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+  }
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw abortReason(signal);
+}
+
+function rethrowIfAborted(err: unknown, signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw abortReason(signal);
+  if (isAbortError(err)) throw err;
+}
+
 /** Build a URL query string; skips undefined/null/empty values. */
 export function buildQuery(query?: Record<string, QueryValue>): string {
   if (query === undefined || query === null) return '';
@@ -99,7 +130,7 @@ function isDirectBody(body: unknown): boolean {
   return false;
 }
 
-async function errorFromResponse(res: Response): Promise<ApiError> {
+async function errorFromResponse(res: Response, signal?: AbortSignal): Promise<ApiError> {
   const statusText = typeof res.statusText === 'string' ? res.statusText.trim() : '';
   let code = STATUS_CODES[res.status] ?? 'INTERNAL';
   let message = statusText !== '' ? `HTTP ${res.status} ${statusText}` : `HTTP ${res.status}`;
@@ -124,7 +155,8 @@ async function errorFromResponse(res: Response): Promise<ApiError> {
         // Non-JSON error body: keep the status-based fallback.
       }
     }
-  } catch {
+  } catch (err) {
+    rethrowIfAborted(err, signal);
     // Body unavailable/consumed: keep the status-based fallback.
   }
 
@@ -165,18 +197,25 @@ export async function request<T = unknown>(
     credentials: 'same-origin',
   };
   if (body !== undefined) init.body = body;
+  if (opts.signal !== undefined) init.signal = opts.signal;
+
+  throwIfAborted(opts.signal);
 
   let res: Response;
   try {
     res = await fetch(url, init);
   } catch (err) {
+    rethrowIfAborted(err, opts.signal);
     const message =
       err instanceof Error && err.message !== '' ? err.message : 'Network request failed';
     throw new ApiError(0, 'NETWORK', message);
   }
 
+  throwIfAborted(opts.signal);
+
   if (!res.ok) {
-    const error = await errorFromResponse(res);
+    const error = await errorFromResponse(res, opts.signal);
+    throwIfAborted(opts.signal);
     if (res.status === 401 && !opts.skipUnauthorized) notifyUnauthorized(error);
     throw error;
   }
@@ -184,15 +223,18 @@ export async function request<T = unknown>(
   if (opts.raw === true) return res;
 
   if (res.status === 204) {
+    throwIfAborted(opts.signal);
     return { data: undefined as T };
   }
 
   let text: string;
   try {
     text = await res.text();
-  } catch {
+  } catch (err) {
+    rethrowIfAborted(err, opts.signal);
     throw new ApiError(res.status, 'INVALID_RESPONSE', 'Could not read response from server');
   }
+  throwIfAborted(opts.signal);
   if (text === '') {
     return { data: undefined as T };
   }
@@ -240,6 +282,17 @@ async function logout(): Promise<void> {
 
 async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
   await request('POST', '/auth/password', { body: { currentPassword, newPassword } });
+}
+
+// ---- plugins
+
+async function plugins(signal?: AbortSignal): Promise<PanelPluginManifest[]> {
+  const res = await request<PanelPluginManifest[]>(
+    'GET',
+    '/plugins',
+    signal === undefined ? undefined : { signal },
+  );
+  return res.data;
 }
 
 // ---- tables / schema
@@ -772,6 +825,7 @@ export const api = {
   login,
   logout,
   changePassword,
+  plugins,
   schema,
   listItems,
   getItem,

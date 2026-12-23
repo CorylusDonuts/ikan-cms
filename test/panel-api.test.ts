@@ -24,6 +24,7 @@ type FetchCall = {
   headers: Headers;
   body: unknown;
   credentials: RequestCredentials | undefined;
+  signal: AbortSignal | null;
 };
 
 function setBase(t: Cleanup, value: string | undefined): void {
@@ -55,6 +56,7 @@ function mockFetch(
       headers: new Headers(init?.headers),
       body: init?.body,
       credentials: init?.credentials,
+      signal: init?.signal ?? null,
     };
     calls.push(call);
     return handler(call);
@@ -256,6 +258,196 @@ test('api: 401 triggers the unauthorized handler unless skipped', async (t) => {
     (err: unknown) => expectApiError(err, 401, 'UNAUTHENTICATED'),
   );
   assert.equal(seen.length, 1);
+});
+
+test('api: plugins hits GET /plugins and returns manifest data', async (t) => {
+  setBase(t, '/admin');
+  const calls = mockFetch(t, () =>
+    jsonResponse({
+      data: [
+        {
+          id: 'inbox',
+          label: 'Inbox',
+          icon: 'mail',
+          order: 20,
+          route: '/plugins/inbox',
+          client: {
+            entry: '/admin/assets/plugins/inbox/index.js',
+            css: null,
+          },
+        },
+      ],
+    }),
+  );
+
+  const list = await api.plugins();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.method, 'GET');
+  assert.equal(calls[0]!.url, '/admin/api/plugins');
+  assert.equal(list.length, 1);
+  assert.equal(list[0]!.id, 'inbox');
+  assert.equal(list[0]!.client.css, null);
+
+  const controller = new AbortController();
+  await api.plugins(controller.signal);
+  assert.equal(calls[1]!.signal, controller.signal);
+});
+
+test('api: request rejects with the abort reason before fetch when already aborted', async (t) => {
+  setBase(t, '/admin');
+  setUnauthorizedHandler(null);
+  t.after(() => setUnauthorizedHandler(null));
+  const seen: ApiError[] = [];
+  setUnauthorizedHandler((err) => {
+    seen.push(err);
+  });
+
+  const original = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    return jsonResponse({ data: null });
+  }) as unknown as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+
+  const controller = new AbortController();
+  const reason = new Error('cancelled before start');
+  controller.abort(reason);
+
+  await assert.rejects(
+    request('GET', '/schema', { signal: controller.signal }),
+    (err: unknown) => err === reason,
+  );
+  assert.equal(fetchCalled, false);
+  assert.equal(seen.length, 0);
+});
+
+test('api: abort during fetch propagates reason without ApiError or unauthorized handling', async (t) => {
+  setBase(t, '/admin');
+  setUnauthorizedHandler(null);
+  t.after(() => setUnauthorizedHandler(null));
+  const seen: ApiError[] = [];
+  setUnauthorizedHandler((err) => {
+    seen.push(err);
+  });
+
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal === null || signal === undefined) {
+        reject(new Error('expected signal'));
+        return;
+      }
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }) as unknown as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+
+  const controller = new AbortController();
+  const reason = new DOMException('cancelled during fetch', 'AbortError');
+  const promise = request('GET', '/schema', { signal: controller.signal });
+  controller.abort(reason);
+
+  await assert.rejects(
+    promise,
+    (err: unknown) => err === reason && !(err instanceof ApiError),
+  );
+  assert.equal(seen.length, 0);
+});
+
+test('api: abort while reading a success body propagates the abort reason', async (t) => {
+  setBase(t, '/admin');
+  setUnauthorizedHandler(null);
+  t.after(() => setUnauthorizedHandler(null));
+  const seen: ApiError[] = [];
+  setUnauthorizedHandler((err) => {
+    seen.push(err);
+  });
+
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  const reason = new DOMException('cancelled during body', 'AbortError');
+  let startedResolve: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => {
+    startedResolve = resolve;
+  });
+  const fakeResponse = {
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    text(): Promise<string> {
+      if (startedResolve !== null) startedResolve();
+      return new Promise<string>((_resolve, reject) => {
+        controller.signal.addEventListener('abort', () => reject(reason), { once: true });
+      });
+    },
+  } as unknown as Response;
+  globalThis.fetch = (async () => fakeResponse) as unknown as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+
+  const promise = request('GET', '/schema', { signal: controller.signal });
+  await started;
+  controller.abort(reason);
+
+  await assert.rejects(
+    promise,
+    (err: unknown) => err === reason && !(err instanceof ApiError),
+  );
+  assert.equal(seen.length, 0);
+});
+
+test('api: abort while reading an error body propagates the abort reason', async (t) => {
+  setBase(t, '/admin');
+  setUnauthorizedHandler(null);
+  t.after(() => setUnauthorizedHandler(null));
+  const seen: ApiError[] = [];
+  setUnauthorizedHandler((err) => {
+    seen.push(err);
+  });
+
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  const reason = new DOMException('cancelled during error body', 'AbortError');
+  let startedResolve: (() => void) | null = null;
+  const started = new Promise<void>((resolve) => {
+    startedResolve = resolve;
+  });
+  const fakeResponse = {
+    ok: false,
+    status: 500,
+    statusText: 'Server Error',
+    text(): Promise<string> {
+      if (startedResolve !== null) startedResolve();
+      return new Promise<string>((_resolve, reject) => {
+        controller.signal.addEventListener('abort', () => reject(reason), { once: true });
+      });
+    },
+  } as unknown as Response;
+  globalThis.fetch = (async () => fakeResponse) as unknown as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+
+  const promise = request('GET', '/schema', { signal: controller.signal });
+  await started;
+  controller.abort(reason);
+
+  await assert.rejects(
+    promise,
+    (err: unknown) => err === reason && !(err instanceof ApiError),
+  );
+  assert.equal(seen.length, 0);
 });
 
 test('api: auth wrappers hit the right endpoints and bodies', async (t) => {

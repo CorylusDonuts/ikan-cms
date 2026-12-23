@@ -38,6 +38,17 @@ function initialTheme(): Theme {
 }
 
 let current = $state<Theme>(initialTheme());
+const themeListeners = new Set<(theme: Theme) => void>();
+
+function notifyTheme(theme: Theme): void {
+  for (const listener of [...themeListeners]) {
+    try {
+      listener(theme);
+    } catch (err) {
+      console.error('[panel theme] subscriber failed', err);
+    }
+  }
+}
 
 export const themeStore = {
   get theme(): Theme {
@@ -45,16 +56,35 @@ export const themeStore = {
   },
 };
 
+/**
+ * Subscribe to future actual theme changes (including toggles). Does not call
+ * immediately; returns an idempotent unsubscribe. Subscriber errors are isolated.
+ */
+export function subscribeTheme(callback: (theme: Theme) => void): () => void {
+  themeListeners.add(callback);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    themeListeners.delete(callback);
+  };
+}
+
 /** Sync reactive state and the root data-theme attribute with stored/OS choice. */
 export function initTheme(): void {
-  current = initialTheme();
-  applyTheme(current);
+  const previous = current;
+  const next = initialTheme();
+  current = next;
+  applyTheme(next);
+  if (next !== previous) notifyTheme(next);
 }
 
 /** Flip the theme, apply it to the document, and persist it. */
 export function toggleTheme(): void {
   const next = otherTheme(current);
+  if (next === current) return;
   current = next;
   applyTheme(next);
   persistTheme(browserStorage(), next);
+  notifyTheme(next);
 }

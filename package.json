@@ -1,11 +1,13 @@
 {
   "name": "ikan-cms",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
     "./cloudflare": "./src/drivers/cloudflare/index.ts",
-    "./assets": "./src/assets.ts"
+    "./assets": "./src/assets.ts",
+    "./panel-client": "./src/plugin-client.ts",
+    "./build": "./src/build/plugin-assets.ts"
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
@@ -28,9 +30,11 @@
   "files": [
     "src",
     "examples/cloudflare-worker.ts",
+    "examples/plugins",
     "README.md",
     "PLAN.md",
     "PANEL.md",
-    "HOOKS_PLAN.md"
+    "HOOKS_PLAN.md",
+    "PLUGIN_SYSTEM.md"
   ]
 }
