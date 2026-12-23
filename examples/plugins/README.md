@@ -6,8 +6,7 @@ requirements, bound services) to a vanilla DOM browser client bundled by
 `buildPluginAssets`, and shows how generated client asset refs are passed to
 `createCms`.
 
-See [`PLUGIN_SYSTEM.md`](../../../PLUGIN_SYSTEM.md) for the frozen contract and
-[`README.md`](../../../README.md) §15 for the summarized docs.
+See [`README.md`](../../../README.md) §15 for the plugin contract and usage docs.
 
 ## Files
 

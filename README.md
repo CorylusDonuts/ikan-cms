@@ -21,7 +21,7 @@ A self-contained CMS engine for **D1-like SQL** + **R2-like blob storage**.
   screens, a tables list and row browser, schema editor, R2 filesystem explorer, and RBAC
   role/user editors, gated by an explicit per-role `panel_access` flag plus the same RBAC
   permission map that protects the API (§11).
-- **V2 plugin system** (see [`PLUGIN_SYSTEM.md`](./PLUGIN_SYSTEM.md) and §15): host plugins use
+- **V2 plugin system** (see §15): host plugins use
   `definePlugin` to register hooks, optional `/api/plugins/<id>/*` routes with declarative
   permission requirements, and caller-bound `rows`/`files`/`schema` services; panel UI plugins
   are framework-agnostic browser ESM route views using `@ikan/cms/panel-client`
@@ -1998,7 +1998,7 @@ hidden markers, validation, RBAC), conditional PUT, and `includeHidden=1`. Runti
 - **Plugins are trusted first-party code**: server plugin code is bundled into the host Worker
   and client bundles/CSS are public same-origin static assets. There is no runtime plugin
   install, no iframe/capability sandbox, no panel component/state reuse, and no enforced CSS or
-  table namespace isolation beyond conventions; see §15 and `PLUGIN_SYSTEM.md` §10.
+  table namespace isolation beyond conventions; see §15.
 - **Panel access is UI-only**: `panel_access` gates whether the panel shell renders on the
   client, and it grants no API/data access and there is no server-side panel gate. The asset bundle
   and login screen are public because login must load. All API routes remain RBAC-checked.
@@ -2049,8 +2049,8 @@ admin panel is reachable at `basePath` (default `/admin`).
 
 ## 15. Plugin system (v2)
 
-The single source of truth for the v2 contract is [`PLUGIN_SYSTEM.md`](./PLUGIN_SYSTEM.md);
-this section summarizes the externally relevant pieces. The runnable example is
+This section describes the externally relevant pieces of the v2 plugin contract.
+The runnable example is
 [`examples/plugins/inbox`](./examples/plugins/inbox) with build/host notes in
 [`examples/plugins/README.md`](./examples/plugins/README.md).
 

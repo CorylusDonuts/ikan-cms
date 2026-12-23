@@ -42,10 +42,6 @@
     "src",
     "examples/cloudflare-worker.ts",
     "examples/plugins",
-    "README.md",
-    "PLAN.md",
-    "PANEL.md",
-    "HOOKS_PLAN.md",
-    "PLUGIN_SYSTEM.md"
+    "README.md"
   ]
 }
