@@ -1,4 +1,4 @@
-# Generalized Hooks — Design & Implementation Plan
+# Generalized Hooks - Design & Implementation Plan
 
 Status: draft for review (breaking change; no backward compatibility).
 
@@ -524,19 +524,19 @@ Common rules for every wave:
   boundaries, and running the wave's verification commands. Lead either accepts or sends
   fixes back within the wave. Only the final wave has independent red-agent review.
 
-### Wave 1 — Contracts, hook core, service rename
+### Wave 1 - Contracts, hook core, service rename
 
 Depends on: none.
 
 Lead: freeze public types in `src/types.ts` and registry interface in `src/core/hooks.ts`
 (review against §3/§4). Then launch parallel delegates:
 
-- Delegate 1A — Hook registry implementation
+- Delegate 1A - Hook registry implementation
   - Owns: `src/core/hooks.ts`.
   - Implement pattern matching/validation, Hook config validation, matched-hook selection,
     phase runners, `dispatch`/`prepare`, system-before-user ordering, error isolation.
   - No service integrations yet; no legacy imports.
-- Delegate 1B — Rename Executor → RowsService
+- Delegate 1B - Rename Executor → RowsService
   - Owns: rename `src/core/execute.ts` → `src/core/rows-service.ts`; all `Executor`
     references and imports across `src/` and `test/` updated to `RowsService` /
     `createRowsService` (mechanical only; no hook behavior changes).
@@ -552,39 +552,39 @@ Lead review gate:
   test/consumer errors until Wave 2/Wave 3; record expected failures.
 - Confirm rename complete and no behavior change slipped in.
 
-### Wave 2 — Service integrations
+### Wave 2 - Service integrations
 
 Depends on: Wave 1 accepted.
 
 Lead: freeze per-service dispatch boundaries and input mutation semantics from §3.4/§4.2;
 confirm shared `CallCtx` usage and no compatibility layers. Parallel delegates:
 
-- Delegate 2A — RowsService integration
+- Delegate 2A - RowsService integration
   - Owns: `src/core/rows-service.ts`, `test/execute.test.ts`.
   - Dispatch `rows.*`; final-input schema re-resolution if table mutated; query/value/pk
     validation; driver error mapping inside operation; cache clone before after only when
     `hasAfter`; version bump placement; delete result boolean.
-- Delegate 2B — Files integration
+- Delegate 2B - Files integration
   - Owns: `src/files/service.ts`, `test/files.test.ts`.
   - Dispatch `files.*` after normalization/RBAC; batch `prepare` preflight for all items;
     final path validation/normalization; conflict preflight after mutated destinations;
     per-item after/error semantics; no path changes mutated after before.
-- Delegate 2C — Schema integration
+- Delegate 2C - Schema integration
   - Owns: `src/core/schema/service.ts`, `src/http/routes/tables.ts`,
     `test/schema.test.ts`, `test/routes-tables.test.ts`.
   - Move DDL RBAC into service; required `CallCtx`; schema event dispatch and createTable
     rollback-before-error; route calls updated; keep `ensureSchema` hook-free.
-- Delegate 2D — Auth integration
+- Delegate 2D - Auth integration
   - Owns: `src/auth/caller.ts`, `src/auth/system.ts`, `src/http/routes/auth.ts`,
     `test/auth.test.ts`, `test/routes-auth.test.ts`.
   - `auth.authenticate` before short-circuit/after result; login throws 401 on bad creds;
     login/password CallCtx signatures; login result role validation via system hook;
     logout route dispatch; password event dispatch; no password exposure in ctx.
-- Delegate 2E — Built-in system hooks rewrite
+- Delegate 2E - Built-in system hooks rewrite
   - Owns: `src/auth/system-hooks.ts`, `test/system-hooks.test.ts`.
   - Rewrite to `Hook[]`; split user/role row events; add auth.login after role validation;
     remove `hooks` dependency/onCreateUser coupling.
-- Delegate 2F — Startup lifecycle integration
+- Delegate 2F - Startup lifecycle integration
   - Owns: `src/core/startup.ts`, `test/startup.test.ts`.
   - Replace `onStartup` loop with `lifecycle.startup` dispatch after system migration;
     preserve memoization/retry single-ctx input behavior.
@@ -595,27 +595,27 @@ Lead review gate:
   solely by Wave 3 wiring not yet updated).
 - Confirm no new wrapper/option types were introduced; verify explicit `CallCtx` calls.
 
-### Wave 3 — Wiring, integration tests, docs/examples
+### Wave 3 - Wiring, integration tests, docs/examples
 
 Depends on: Wave 2 accepted.
 
 Lead: freeze wiring graph and config validation contract from §3.8/§4.2; confirm removed
 legacy public fields are gone. Parallel delegates:
 
-- Delegate 3A — Public wiring and exports
+- Delegate 3A - Public wiring and exports
   - Owns: `src/create.ts`, `src/index.ts`, any remaining `src/` files not owned in Wave 2
     that still reference old hook API (grep-driven; coordinate none with 3B/3C).
   - Build registry with system hooks + user `Hook[]` + lazy service provider; wire
     RowsService/Files/Schema/Auth/Startup/routes; validate hooks at wiring; remove
     old composition/`onStartup`; ensure service handles available in hook ctx.
-- Delegate 3B — Integration test migration
+- Delegate 3B - Integration test migration
   - Owns: `test/e2e.test.ts`, `test/security.test.ts`, `test/routes-items.test.ts`,
     `test/routes-schema.test.ts`, `test/routes-files.test.ts`, and any remaining
     test files not owned in Wave 2 that reference removed hook/onStartup/Executor API.
   - Update to new hooks arrays, explicit CallCtx, lifecycle.startup; add coverage for
     hooks calling services with `skipHooks`, trusted input mutation, auth caller/role
     visibility, and schema DDL events.
-- Delegate 3C — Docs and examples
+- Delegate 3C - Docs and examples
   - Owns: `README.md`, `PLAN.md`, `examples/cloudflare-worker.ts`.
   - Remove old hook API/onStartup docs; document new event table/phases/mutation model/
     auth context/service calls with explicit CallCtx/skipHooks/breaking changes; update
@@ -629,7 +629,7 @@ Lead review gate:
 - Review docs/examples for consistency with frozen contracts; verify no backward-compat
   surface remains and added-code footprint stays minimal.
 
-### Wave 4 — Final hardening and red-team review (last wave)
+### Wave 4 - Final hardening and red-team review (last wave)
 
 Depends on: Wave 3 accepted.
 

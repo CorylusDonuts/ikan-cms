@@ -2240,7 +2240,7 @@ export default definePanelPlugin({
   colors define namespaced custom properties; dark overrides go under
   `html[data-theme='dark']` or token values. Do not override `body`/`*`/`:root`/`html`, set
   `data-theme`, mutate `document.documentElement.dataset.theme` or `localStorage['cms-theme']`,
-  or implement theme toggles — the panel owns theme and sets `color-scheme`. Plugin JS reads
+  or implement theme toggles - the panel owns theme and sets `color-scheme`. Plugin JS reads
   `host.theme` if it needs the current theme.
 
 `examples/plugins/inbox/client/index.ts` and `views.ts` show a vanilla DOM plugin using

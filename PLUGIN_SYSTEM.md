@@ -1,6 +1,6 @@
-# ikan-cms Panel Plugin System (v2) — Frozen Contract & Delivery Plan
+# ikan-cms Panel Plugin System (v2) - Frozen Contract & Delivery Plan
 
-Status: **DRAFT FOR REVIEW — freeze after lead/user approval**
+Status: **DRAFT FOR REVIEW - freeze after lead/user approval**
 Owner: Lead (contract + integration review)
 Scope: `ikan-cms` only. `teman-kwir` migration remains out of scope until this
 system is implemented, reviewed, and red-teamed.
@@ -676,7 +676,7 @@ Returns:
        `HttpError(403, 'FORBIDDEN', 'forbidden')` (use existing denied helper
        shape).
    - Build `session = { username, role, panel: true, permissions: caller.permissions }`.
-   - Return `json(registry.manifestsFor(session), 200)` — existing
+   - Return `json(registry.manifestsFor(session), 200)` - existing
      `cache-control: no-store` envelope `{ data: PanelPluginManifest[] }`.
    - Other methods on `/plugins` are handled by the core router → `405` with
      `Allow: GET` (existing `jsonError` + allow header behavior).
@@ -1591,7 +1591,7 @@ Core panel build contract:
 
 ---
 
-## 11. Delivery Plan — Waves, Delegates, Ownership, Review Gates
+## 11. Delivery Plan - Waves, Delegates, Ownership, Review Gates
 
 Rules for every delegate:
 
@@ -1606,7 +1606,7 @@ Rules for every delegate:
 - Never hand-edit `src/panel/assets.generated.ts`; lead runs
   `npm run panel:build` at review gates and commits regenerated output.
 
-### Wave 1 — Shared routing + plugin core foundation (single delegate)
+### Wave 1 - Shared routing + plugin core foundation (single delegate)
 
 Owns:
 - `src/routing.ts` (new)
@@ -1657,9 +1657,9 @@ Tests:
 - Run `npm test`, `npm run typecheck`.
 - Only then start Wave 2.
 
-### Wave 2 — Integration, panel shell, build helper (parallel delegates)
+### Wave 2 - Integration, panel shell, build helper (parallel delegates)
 
-**Delegate 2A — Server HTTP + wiring integration**
+**Delegate 2A - Server HTTP + wiring integration**
 
 Owns:
 - `src/http/routes/plugins.ts` (new)
@@ -1680,7 +1680,7 @@ Implement §5.1/§5.2:
   fails wiring, no-plugin regression.
 - Must not touch routing/registry/types/panel/build files or package.json.
 
-**Delegate 2B — Panel shell, router, host/runtime, screen, theme/CSS**
+**Delegate 2B - Panel shell, router, host/runtime, screen, theme/CSS**
 
 Owns:
 - `src/panel/lib/router.ts`
@@ -1720,7 +1720,7 @@ Implement §7, §8:
   package.json, or `assets.generated.ts`.
 - Run `npm test`, `npm run typecheck`, `npm run panel:check` as verification.
 
-**Delegate 2C — Build helper + asset caching fix**
+**Delegate 2C - Build helper + asset caching fix**
 
 Owns:
 - `src/build/plugin-assets.ts` (new)
@@ -1752,7 +1752,7 @@ Implement §9:
   / `src/panel/vite.config.ts` / `src/panel/index.html` / `src/assets.ts`
   (owned by 2D); generated test fixtures under test/helpers or temp dirs only.
 
-**Delegate 2D — Panel build Svelte runtime sharing (optional mode)**
+**Delegate 2D - Panel build Svelte runtime sharing (optional mode)**
 
 Owns:
 - `scripts/build-panel.ts`
@@ -1793,9 +1793,9 @@ Implement §9.3.2 core-panel side:
 - Spot-check build helper generated output and panel shell manually if
   practical; only then Wave 3.
 
-### Wave 3 — Docs, example, independent contract tests (parallel delegates)
+### Wave 3 - Docs, example, independent contract tests (parallel delegates)
 
-**Delegate 3A — Docs + framework-agnostic example plugin**
+**Delegate 3A - Docs + framework-agnostic example plugin**
 
 Owns:
 - `README.md`
@@ -1827,7 +1827,7 @@ Document:
   needed for view factory test with fake target or static shape).
 - Must not modify implementation source files or other tests.
 
-**Delegate 3B — Independent contract-compliance test pass**
+**Delegate 3B - Independent contract-compliance test pass**
 
 Owns:
 - `test/plugins-contract.test.ts` (new only; no implementation file edits)
@@ -1848,7 +1848,7 @@ evidence; do not patch implementation.
 - Triage 3B findings; assign fixes to owning wave/delegate or fix as lead;
   re-run gates. Only then Wave 4.
 
-### Wave 4 — Red team / security & bug hunt (single independent delegate)
+### Wave 4 - Red team / security & bug hunt (single independent delegate)
 
 Work on isolated `/tmp` copy (copy repo including tests/node_modules or
 symlink node_modules; suffix), never modify `~/Dev/ikan-cms` or

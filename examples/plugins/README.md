@@ -184,7 +184,7 @@ client keys must exist in the merged assets with JavaScript/CSS content types,
 routes must compile and be unique, hooks must be valid, and panel metadata must
 satisfy the contract. Server plugin code is bundled into the Worker; there is
 no runtime server loading. Client assets and CSS are public static files served
-under `basePath` — do not put secrets in them.
+under `basePath` - do not put secrets in them.
 
 The manifest endpoint `GET ${basePath}/api/plugins` (for example
 `/admin/api/plugins`) returns base-prefixed client URLs, so the panel handles

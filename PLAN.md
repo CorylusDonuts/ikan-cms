@@ -20,7 +20,7 @@ package (`"@ikan/cms": "file:../ikan-cms"`). Nothing in `src/` may import from t
 - Schemaless tables: introspection-driven, lazy per-table schema cache, DDL endpoints.
 - Startup gate: system migration via introspection (`ensureSchema`), then the
   `lifecycle.startup` hook event.
-- Hooks: event-based `Hook[]` — events for `auth.*`, `rows.*`, `files.*`, `schema.*`, and
+- Hooks: event-based `Hook[]` - events for `auth.*`, `rows.*`, `files.*`, `schema.*`, and
   `lifecycle.startup`; exact/domain-wildcard/`*` patterns; `match` + `before`/`after`/`error`
   phases; hooks receive `ctx.caller`/`ctx.request` and live service handles (`ctx.rows`,
   `ctx.files`, `ctx.schema`) called with explicit `CallCtx` (`{ caller, request?, skipHooks? }`).
@@ -897,7 +897,7 @@ and `after` phases run user -> system. **Table matching is case-insensitive**
   - **User-creation policy** is no longer coupled into the built-in hooks: use a user
     `rows.insert` hook with `match: ctx => ctx.input.table.toLowerCase() === '_cms_users'` and a
     `before` phase (system `before` hooks run first, so user hooks mutate after built-in
-    validation — trusted hook behavior).
+    validation - trusted hook behavior).
 - `_cms_roles`:
   - `rows.insert`/`rows.update` `before`: if `table_permissions`/`folder_permissions` is an object,
     validate via `parseRolePermissions` and canonicalize with `JSON.stringify`; if a string, parse
@@ -919,7 +919,7 @@ and `after` phases run user -> system. **Table matching is case-insensitive**
   `UNIQUE constraint failed` → `HttpError(409,'CONFLICT',...)`, `NOT NULL constraint failed` →
   VALIDATION 400.
 
-`src/core/hooks.ts` — event hook registry/dispatcher (see `HOOKS_PLAN.md` §3–§4):
+`src/core/hooks.ts` - event hook registry/dispatcher (see `HOOKS_PLAN.md` §3–§4):
 ```ts
 export type HookServices = { rows: RowsService; files: FileService; schema: SchemaService };
 export type PreparedHookEvent<E extends HookEvent> = {
