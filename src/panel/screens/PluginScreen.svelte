@@ -13,7 +13,7 @@
     createPluginModuleLoader,
     validatePluginModule,
   } from '../lib/plugin-runtime.ts';
-  import type { PluginActivationState } from '../lib/plugin-runtime.ts';
+  import type { CssLinkLike, PluginActivationState } from '../lib/plugin-runtime.ts';
   import { loadPlugins, pluginsStore } from '../lib/plugins.svelte.ts';
   import type { PanelRoute } from '../lib/router.ts';
   import { handleLinkClick, navigate } from '../lib/router.svelte.ts';
@@ -37,24 +37,7 @@
   let destroyed = false;
 
   const cssManager = createCssLinkManager({
-    createLink: () => {
-      const link = document.createElement('link');
-      return {
-        setAttribute(name: string, value: string) {
-          link.setAttribute(name, value);
-        },
-        addEventListener(
-          type: 'load' | 'error',
-          listener: () => void,
-          options?: { once?: boolean },
-        ) {
-          link.addEventListener(type, listener, options);
-        },
-        remove() {
-          link.remove();
-        },
-      };
-    },
+    createLink: () => document.createElement('link') as unknown as CssLinkLike,
     appendLink: (link) => {
       document.head.appendChild(link as unknown as HTMLLinkElement);
     },
